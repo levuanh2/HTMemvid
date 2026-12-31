@@ -103,7 +103,10 @@ def sf_env(monkeypatch):
     monkeypatch.setenv("SINGLE_FLIGHT_WAIT_SECONDS", "1.0")
     monkeypatch.setenv("SINGLE_FLIGHT_POLL_INTERVAL_SECONDS", "0.05")
     monkeypatch.setenv("SINGLE_FLIGHT_LOCK_TTL_SECONDS", "180")
-    monkeypatch.setattr(main, "_get_session_history_safe", lambda sid, n: [])
+    monkeypatch.setattr(main, "_get_session_history_safe", lambda sid, n, user_id=None: [])
+    # Coalescing is the HITL-off path; with HITL on it is bypassed (PR-R3-07,
+    # tests/test_mr_r3_hitl_regression.py). The code default of HITL_ENABLED is on.
+    monkeypatch.setattr(main, "_hitl_active", lambda: False)
     served = []
     monkeypatch.setattr(main, "_finalize_from_cache",
                         lambda jid, sid, q, cached, **kw: served.append((jid, cached)))
@@ -172,7 +175,14 @@ def test_follower_fail_open_when_leader_vanishes(sf_env):
 
 def test_redis_down_bypass(monkeypatch):
     monkeypatch.setenv("SINGLE_FLIGHT_ENABLED", "true")
-    monkeypatch.setattr(main, "_get_session_history_safe", lambda sid, n: [])
+    monkeypatch.setattr(main, "_get_session_history_safe", lambda sid, n, user_id=None: [])
+    # See test_overload.py::test_rate_limit_require_redis_rejects_when_down
+    # for why REDIS_URL must be removed, not just `reset_for_tests(None)`:
+    # that only clears an injected FAKE client, it doesn't stop `get_redis()`
+    # from connecting for real when REDIS_URL is actually set and reachable
+    # — true since backend-integration-and-smoke started running a real
+    # Redis service (first real CI run surfaced this, 2026-09-27).
+    monkeypatch.delenv("REDIS_URL", raising=False)
     redis_client.reset_for_tests(None)  # no client -> get_redis() returns None
     try:
         r = main._single_flight_try("j6", "nội dung là gì", [], True, None, None, "s1")

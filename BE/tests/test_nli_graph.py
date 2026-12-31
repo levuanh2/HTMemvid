@@ -8,6 +8,10 @@ import app.domains.retrieval.nli as nli
 from tests._qg_build import StubChunk, base_env, build, init_state, run
 
 
+def _texts(out):
+    return [str(c).rsplit("\n", 1)[-1] for c in out["retrieved_chunks"]]
+
+
 class _SlowLoadNli:
     """NLI giả: tải model chậm (lazy trong _ensure_model), nhưng predict nhanh.
 
@@ -51,7 +55,7 @@ def test_nli_on_drops_conflicting_chunk(monkeypatch):
     monkeypatch.setattr(nli, "detect_conflicts", lambda *a, **k: [{"i": 0, "j": 2, "score": 0.9}])
     g, _ = build(retriever_chunks=chunks)
     out = run(g, init_state("q"))
-    assert out["retrieved_chunks"] == ["c0", "c1"]
+    assert _texts(out) == ["c0", "c1"]
     assert out["retrieved_sources"] == ["s0", "s1"]
     assert out["context_conflicts"] == [{"i": 0, "j": 2, "score": 0.9}]
     assert out["payload"]["answer"] == "generated answer"
@@ -63,7 +67,7 @@ def test_nli_no_conflict_keeps_all(monkeypatch):
     monkeypatch.setattr(nli, "detect_conflicts", lambda *a, **k: [])
     g, _ = build(retriever_chunks=chunks)
     out = run(g, init_state("q"))
-    assert out["retrieved_chunks"] == ["c0", "c1", "c2"]
+    assert _texts(out) == ["c0", "c1", "c2"]
     assert out["context_conflicts"] == []
 
 
@@ -78,7 +82,7 @@ def test_nli_error_keeps_pipeline_alive(monkeypatch):
     g, _ = build(retriever_chunks=chunks)
     out = run(g, init_state("q"))
     # Lỗi NLI → giữ nguyên toàn bộ chunk; vẫn trả lời được.
-    assert out["retrieved_chunks"] == ["c0", "c1", "c2"]
+    assert _texts(out) == ["c0", "c1", "c2"]
     assert out["payload"]["answer"] == "generated answer"
 
 
@@ -101,5 +105,5 @@ def test_nli_warmup_loads_model_outside_timeout(monkeypatch):
 
     # Load 2s đã nằm trong warmup (timeout rộng) → detect_conflicts kịp trong 1s.
     assert out["context_conflicts"] == [{"i": 0, "j": 1, "score": 1.0}]
-    assert out["retrieved_chunks"] == ["c0"]  # c1 (hạng thấp, mâu thuẫn) bị loại
+    assert _texts(out) == ["c0"]  # c1 (hạng thấp, mâu thuẫn) bị loại
     assert out["payload"]["answer"] == "generated answer"

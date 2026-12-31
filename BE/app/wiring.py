@@ -40,10 +40,11 @@ def build_graphs(
     set_cached: Callable[..., Any],
     check_sources_status: Callable[..., Any],
     get_source_status_by_stem: Callable[..., Any],
-    search_index: Callable[..., Any],
     summarize_results: Callable[..., Any],
     query_with_memory_tree: Callable[..., Any],
-    get_session_history: Callable[..., Any] | None,
+    query_da_huy: Callable[[str], bool] | None = None,
+    find_memory_candidates: Callable[..., Any] | None = None,
+    answer_from_memory: Callable[..., Any] | None = None,
     # mindmap deps
     collect_mindmap_input: Callable[..., dict],
     mindmap_pipeline: Any,
@@ -51,7 +52,8 @@ def build_graphs(
     # summary deps (reuse collect_mindmap_input làm collect_input)
     summary_pipeline: Any | None = None,
     persist_summary: Callable[[dict], None] | None = None,
-    retriever: Any | None = None,
+    retriever: Any,
+    query_deps: dict[str, Any] | None = None,
 ) -> Graphs:
     """Dựng 3 graph; lỗi từng graph được nuốt (trả None) để app vẫn chạy phần còn lại."""
     g = Graphs()
@@ -75,17 +77,18 @@ def build_graphs(
         from app.graphs.query_graph import build_query_graph
         g.query = build_query_graph(
             data_dir=data_dir,
-            index_meta_path=index_meta_path,
             jobs_update=jobs_update,
             make_cache_key=make_cache_key,
             get_cached=get_cached,
             set_cached=set_cached,
             check_sources_status=check_sources_status,
             get_source_status_by_stem=get_source_status_by_stem,
-            search_index=search_index,
             summarize_results=summarize_results,
             query_with_memory_tree=query_with_memory_tree,
-            get_session_history=get_session_history,
+            da_huy=query_da_huy,
+            find_memory_candidates=find_memory_candidates,
+            answer_from_memory=answer_from_memory,
+            **(query_deps or {}),
             retriever=retriever,
         )
     except Exception as exc:

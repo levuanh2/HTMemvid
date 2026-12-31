@@ -110,8 +110,8 @@ def test_cross_user_no_shared_cache_real_graph(monkeypatch):
     from tests import _qg_build as qb
     qb.base_env(monkeypatch)
     g, cache = qb.build()
-    qb.run(g, qb.init_state("một câu hỏi độc lập rõ ràng", cache_scope="userA"), thread_id="ta")
-    qb.run(g, qb.init_state("một câu hỏi độc lập rõ ràng", cache_scope="userB"), thread_id="tb")
+    qb.run(g, qb.user_state("một câu hỏi độc lập rõ ràng", "userA"), thread_id="ta")
+    qb.run(g, qb.user_state("một câu hỏi độc lập rõ ràng", "userB"), thread_id="tb")
     keys = list(cache)
     assert any("::userA::" in k for k in keys)
     assert any("::userB::" in k for k in keys)
@@ -128,6 +128,6 @@ def test_same_user_same_query_reuses_cache_real_graph(monkeypatch):
         return "generated answer"
 
     g, cache = qb.build(summarize=_sum)
-    qb.run(g, qb.init_state("một câu hỏi độc lập rõ ràng", cache_scope="u1"), thread_id="t1")
-    qb.run(g, qb.init_state("một câu hỏi độc lập rõ ràng", cache_scope="u1"), thread_id="t2")
+    qb.run(g, qb.user_state("một câu hỏi độc lập rõ ràng", "u1"), thread_id="t1")
+    qb.run(g, qb.user_state("một câu hỏi độc lập rõ ràng", "u1"), thread_id="t2")
     assert calls["n"] == 1  # second run hit the u1-scoped cache (no re-generate)

@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from app.log_privacy import node_metadata
+
 _lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -58,6 +60,16 @@ def note_llm_call() -> None:
             r.incrby("metrics:llm:calls", 1)
     except Exception:
         pass  # fail-open: lỗi Redis nuốt tại chỗ
+    _note_trace("llm")
+
+
+def _note_trace(kind: str) -> None:
+    """PR-R3-10 local trace counter; a no-op unless a traced query job is running."""
+    try:
+        from app.graphs.local_trace import note_provider_call
+        note_provider_call(kind)
+    except Exception:
+        pass
 
 
 def llm_calls_total() -> int:
@@ -105,7 +117,7 @@ def read_job_events(job_id: str) -> list[dict]:
                 except Exception:
                     mdd = {}
                 out.append({"node": node, "status": status,
-                            "duration_ms": dur, "ts": ts, "metadata": mdd})
+                            "duration_ms": dur, "ts": ts, "metadata": node_metadata(mdd)})
             return out
         finally:
             conn.close()
@@ -139,7 +151,7 @@ def log_node_event(
     Local observability thay LangSmith.
     status: ok | error | timeout
     """
-    md = metadata or {}
+    md = node_metadata(metadata)
     with _lock:
         p = log_db_path()
         p.parent.mkdir(parents=True, exist_ok=True)

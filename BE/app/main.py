@@ -336,7 +336,7 @@ from app.clients.redis_client import MirroredCounter as _MirroredCounter
 
 _SF_METRICS: Dict[str, int] = _MirroredCounter("sf", {
     "leader": 0, "follower": 0, "follower_hit": 0, "timeout": 0,
-    "fail_open": 0, "bypass_unsafe": 0, "bypass_followup": 0, "bypass_disabled": 0,
+    "fail_open": 0, "bypass_unsafe": 0, "bypass_followup": 0, "bypass_disabled": 0, "bypass_hitl": 0,
     "redis_error_fail_open": 0, "dup_avoided": 0, "release_ok": 0, "release_fail": 0,
     # PR#4: follower nhả admission slot khi ngủ chờ leader / bị từ chối re-admit
     # lúc fail-open (slot đã bị request khác lấy trong lúc chờ).
@@ -428,9 +428,17 @@ def _single_flight_try(jid: str, question: str, sources: list, use_mem: bool,
     slot (follower ngủ không được đốt slot của query thật). Leader/bypass/warm-hit
     KHÔNG gọi (các đường đó hoặc chạy graph ngay hoặc trả kết quả ngay).
     """
-    if not _sf_enabled():
+    if _evidence_gate_on() or not _sf_enabled():
         _SF_METRICS["bypass_disabled"] += 1
         _sf_log("singleflight_disabled")
+        return {"served": False, "lock": None}
+
+    # PR-R3-07 (SEC-07, from StudyMap): this path serves a cached answer BEFORE the
+    # graph runs, so it would skip ReviewGate. With HITL on, every answer goes through
+    # the graph, and coalescing is off too (a paused leader leaves followers waiting).
+    if _hitl_active():
+        _SF_METRICS["bypass_hitl"] += 1
+        _sf_log("singleflight_bypass_hitl")
         return {"served": False, "lock": None}
 
     # Unsafe/private → never coalesce (respect cache risk policy).
@@ -1443,6 +1451,38 @@ def _check_sources_status(selected_sources: List[str]) -> Dict[str, str]:
 # LangGraph pipelines được dựng tập trung ở app/wiring.py — gọi ở CUỐI khối init
 # (sau khi mọi callback/helper cần thiết đã sẵn sàng).
 
+def _query_da_huy(job_id: str) -> bool:
+    """Has the user cancelled this query job? The graph checks it at every node
+    boundary. A failed flag read returns False: a healthy job must not die because
+    the cancel lookup failed (ported from StudyMap d8b3e0d2)."""
+    try:
+        from app.domains.jobs.jobs_store import is_cancel_requested
+        return bool(is_cancel_requested(job_id))
+    except Exception:
+        return False
+
+
+def _hitl_active() -> bool:
+    """True when answers must pass ReviewGate: the HITL flag as read now, or a compiled
+    query graph that has the node. An unreadable flag counts as on (fail closed; it
+    only costs single-flight coalescing)."""
+    try:
+        from shared.config import get_settings
+        if get_settings().hitl_enabled:
+            return True
+    except Exception:
+        return True
+    try:
+        return "ReviewGate" in (getattr(QUERY_GRAPH, "nodes", None) or {})
+    except Exception:
+        return True
+
+
+def _evidence_gate_on() -> bool:
+    """RAG_EVIDENCE_GATE=1 (same rule as evidence_gate.enabled, without importing it)."""
+    return (os.getenv("RAG_EVIDENCE_GATE", "0") or "").strip() == "1"
+
+
 def _get_session_history_safe(session_id: str, limit: int) -> list:
     try:
         from app.domains.jobs.sessions_store import get_history as _gh
@@ -1536,6 +1576,11 @@ try:
 except Exception:
     pass
 
+from app.domains.retrieval.hybrid import HybridRetriever as _HybridRetriever  # noqa: E402
+
+# Composition root: the only place that knows the concrete retriever (StudyMap d8b3e0d2).
+RETRIEVER = _HybridRetriever(index_path=INDEX_FAISS_PATH, meta_path=INDEX_META_JSON_PATH)
+
 _graphs = _build_graphs(
     data_dir=DATA_DIR,
     index_meta_path=INDEX_META_JSON_PATH,
@@ -1551,10 +1596,10 @@ _graphs = _build_graphs(
     set_cached=_set_cached_query,
     check_sources_status=_check_sources_status,
     get_source_status_by_stem=_get_source_status_by_stem,
-    search_index=search_index,
     summarize_results=summarize_results,
     query_with_memory_tree=query_with_memory_tree,
-    get_session_history=_get_session_history_safe,
+    query_da_huy=_query_da_huy,
+    retriever=RETRIEVER,
     collect_mindmap_input=collect_mindmap_input,
     mindmap_pipeline=_get_mindmap_pipeline(),
     persist_mindmap=mindmap_store.save_record,
@@ -2233,6 +2278,20 @@ def query():
     # already 401s without a user, so req_user_id is set here under enforcement; the
     # sentinel is a fail-safe that still never collapses to "public".
     cache_scope = (req_user_id or "\x00__no_user__") if auth_enforce else "public"
+    # Slice 6b: the ported query graph fails closed on a non-public cache scope that
+    # carries no AuthorizedScope. Build it here from the stems that
+    # _resolve_owned_query_sources already checked against the caller (owner-only, D3).
+    authorized_scope = None
+    if auth_enforce:
+        try:
+            from app.domains.auth.query_scope import build_query_scope as _build_query_scope
+            authorized_scope = _build_query_scope(
+                user_id=q_uid, raw_sources=data.get('sources') or [],
+                resolved_sources=list(selected_sources or []), auth_protected=True,
+            ).to_dict()
+        except ValueError:
+            _query_semaphore.release()
+            return jsonify({'error': 'Không thể xác minh phạm vi tài liệu cho câu hỏi này.'}), 403
     # Conversation Context Layer: ensure the conversation row exists (flag-gated, fail-open).
     if _conversation_enabled() and not (conv_enforce and not req_user_id):
         try:
@@ -2389,6 +2448,7 @@ def query():
                 # when the flag is off → shared cache unchanged). Replaces the Phase C
                 # auth_no_cache bypass.
                 "cache_scope": cache_scope,
+                "authorized_scope": authorized_scope,
                 "retrieved_chunks": [],
                 "retrieved_sources": [],
                 "context": "",

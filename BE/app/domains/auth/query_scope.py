@@ -66,8 +66,13 @@ def check_state_scope(state: Mapping[str, Any], *, auth_required: bool,
     if public_scope_required:
         return None, SCOPE_NOT_PROTECTED
     raw = state.get("authorized_scope")
+    must = bool(auth_required) or (state.get("cache_scope") or "public") != "public"
     if raw is None:
-        return None, SCOPE_MISSING
+        # Slice 6b: same rule as StudyMap's graph. With auth off and the shared
+        # "public" cache scope (HTMemvid's default single-user mode, and the behaviour of
+        # baseline 9c157f68) the graph keeps the whole-corpus path. Anything keyed to a
+        # user, or any deployment that enforces auth, still fails closed here.
+        return (None, SCOPE_MISSING) if must else (None, None)
     try:
         scope = _parse(raw)
     except (ValueError, TypeError):
@@ -89,10 +94,16 @@ def check_state_scope(state: Mapping[str, Any], *, auth_required: bool,
 def evidence_scope_violations(state, stems: Iterable[Any], *, auth_required: bool,
                               public_scope_required: bool = False) -> int:
     stems = list(stems or [])
+    if not stems:
+        return 0
     scope, reason = check_state_scope(state, auth_required=auth_required,
                                      public_scope_required=public_scope_required)
     if reason:
         return len(stems)
+    if scope is None:
+        # Nothing is enforced: auth off and the shared "public" cache scope (see
+        # check_state_scope). Same as StudyMap; every stem is in the whole corpus.
+        return 0
     return sum(not isinstance(stem, str) or not scope.allows(stem) for stem in stems)
 
 

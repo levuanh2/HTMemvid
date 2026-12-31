@@ -1,0 +1,116 @@
+{
+  "original": {
+    "bytes": 966,
+    "sha256": "45ad5572c761ff6339b9753f0c4051692c12a096a6efb6addc13fca51a876917",
+    "zlib_bytes": 178
+  },
+  "normalized": {
+    "bytes": 945,
+    "sha256": "b2b3cb4b54005756584c4439d24eafb6e23688b50caac60958f9c8007dde3531",
+    "zlib_bytes": 181
+  },
+  "chunks": [
+    {
+      "bytes": 94,
+      "sha256": "8367aec12f5ac7057f700963a374f0851a8f33b8bcf79103af29ce3f265bf1a5",
+      "zlib_bytes": 64
+    },
+    {
+      "bytes": 94,
+      "sha256": "562fa8cb83908f6716feb2ce0b56b7eef3ef73d1ab64a250d014a5407d6f6880",
+      "zlib_bytes": 63
+    },
+    {
+      "bytes": 93,
+      "sha256": "85faedd5a2b57b3c56c1b7499467077462b0b2cac17899e36b4d5f08839b28da",
+      "zlib_bytes": 64
+    },
+    {
+      "bytes": 93,
+      "sha256": "3a50c79acb7ccbe49e009f10db5203092e2581d4c7dd50fc853257b86244f0da",
+      "zlib_bytes": 64
+    },
+    {
+      "bytes": 93,
+      "sha256": "e6d60af72106c26145efa19a453fb33a35d83a4524969cb9a6d312fc5978b880",
+      "zlib_bytes": 65
+    },
+    {
+      "bytes": 95,
+      "sha256": "c8dc46e18ea341ea2c9795b0af3f7e2084f113d3234e6b7b0f1b7c9f7843443c",
+      "zlib_bytes": 65
+    },
+    {
+      "bytes": 95,
+      "sha256": "b632ea8950bfc363e297cb24940e7df020da5406837fbe3816f5275d54834fc5",
+      "zlib_bytes": 65
+    },
+    {
+      "bytes": 95,
+      "sha256": "6ae5f4a8fb7c760c52dca72323198d350c4174cefecdd57e8cde5ad85c08c2a4",
+      "zlib_bytes": 66
+    },
+    {
+      "bytes": 95,
+      "sha256": "a04ace36cbdd24a52e0372f0e846a8b1b1291d63d85bb68721adf5f49faf8e43",
+      "zlib_bytes": 65
+    },
+    {
+      "bytes": 89,
+      "sha256": "ef579947fae81b7f2953d9968d269fa3c662846641609a228e472a675bff9a1d",
+      "zlib_bytes": 63
+    }
+  ],
+  "config": {
+    "codec": "mp4v",
+    "ecc": "L",
+    "frame_size": 512,
+    "chunk_bytes": 96,
+    "fps": 1,
+    "border": 4,
+    "payload_format": "fixed"
+  },
+  "levels": {
+    "original": [
+      0
+    ],
+    "drop_pct": [
+      10,
+      30,
+      50
+    ],
+    "crf": [
+      18,
+      23,
+      28,
+      35
+    ],
+    "scale_pct": [
+      75,
+      50,
+      25
+    ],
+    "sigma": [
+      10,
+      40,
+      80
+    ]
+  },
+  "seed": 42,
+  "rng": "PCG64",
+  "detectors": [
+    "opencv",
+    "aruco"
+  ],
+  "ffmpeg": "ffmpeg version 7.1.6-0+deb13u1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "python": "3.11.18",
+  "opencv": "5.1.0",
+  "packages": {
+    "numpy": "2.4.6",
+    "qrcode": "8.3.1",
+    "pillow": "13.0.0"
+  },
+  "ffmpeg_args": "libx264 medium threads=1 yuv420p",
+  "source_sha256": "af51c308e0b9eb29ccae4716ac3cd4d5d0767a8822628bbe72473766cec0edb8",
+  "csv_sha256": "643a303bbda3cd26bfd81c90d32ad605b2bf7a1de236254db30597dfa890d79a"
+}

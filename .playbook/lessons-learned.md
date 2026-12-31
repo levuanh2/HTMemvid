@@ -177,6 +177,8 @@ smoke-verified trên stack `memvid_auth_smoke` rebuild từ code mới.
   trước khi tới handler). Không sửa auth env (ngoài phạm vi). Mock route đã cập nhật đúng chữ ký mới
   (`_summary_input_and_hash(sources, length_mode, mode)`, `_start_summary_job(..., length_mode, mode)`).
 
+- **Regression bổ sung (31-12-2026):** test ownership cũng cần đi qua hợp đồng ba tham số của route. Thay mock hash hai tham số bằng helper thật và SQLite tạm; kiểm tra cache hit/miss theo cả owner và mode, không nới assertion HTTP. Đây là sửa kiểm thử, không thay runtime.
+
 ## Summary v3 Phase 2 (2026-07-16): source pointer suy DETERMINISTIC từ metadata chunk, KHÔNG từ LLM
 
 - **Root cause / bối cảnh:** summary section chỉ có `chunk_refs` (id) — không đủ metadata để FE

@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -75,6 +76,25 @@ _COST_PER_CALL_USD = float(os.getenv("SEMANTIC_CACHE_COST_PER_CALL_USD", "0") or
 # bge-m3 (docs/SEMANTIC_CACHE_SPEC.md) cho thấy vùng 0.80-0.88 chồng lấn positive/negative.
 _JUDGE_ENABLED = (os.getenv("SEMANTIC_CACHE_JUDGE_ENABLED", "1") or "").strip().lower() not in ("0", "false", "no", "off")
 _JUDGE_TIMEOUT_SEC = float(os.getenv("SEMANTIC_CACHE_JUDGE_TIMEOUT_SEC", "15"))
+# S6-PD-002: the judge deadline bounds how long the *request* waits for a verdict,
+# measured from the judge_reuse call. A late worker is abandoned, never waited for;
+# its own HTTP call to the local model carries the same timeout, so it ends on its
+# own. At most _JUDGE_MAX_INFLIGHT judge calls may run at once (late ones included);
+# beyond that the judge is skipped at once (deny), so stalled calls cannot pile up.
+_JUDGE_MAX_INFLIGHT = max(1, int(os.getenv("SEMANTIC_CACHE_JUDGE_MAX_INFLIGHT", "2")))
+_judge_slots = threading.BoundedSemaphore(_JUDGE_MAX_INFLIGHT)
+_judge_executor = None
+_judge_executor_lock = threading.Lock()
+
+
+def _get_judge_executor():
+    global _judge_executor
+    with _judge_executor_lock:
+        if _judge_executor is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _judge_executor = ThreadPoolExecutor(
+                max_workers=_JUDGE_MAX_INFLIGHT, thread_name_prefix="cache-judge")
+        return _judge_executor
 _JUDGE_LOW = 0.80    # = threshold floor; KHÔNG hạ (poisoning)
 _JUDGE_HIGH = 0.88   # trên mức này khỏi cần judge
 
@@ -608,21 +628,35 @@ def judge_reuse(
     if os.getenv("SKIP_MODEL_LOAD") == "1":
         return False
     METRICS["judge_calls"] += 1
+    deadline = time.monotonic() + _JUDGE_TIMEOUT_SEC
+    if not _judge_slots.acquire(blocking=False):
+        METRICS["judge_busy"] += 1
+        logger.info("[cache] event=cache_borderline_judge verdict=deny reason=judge_busy")
+        return False
     try:
-        from concurrent.futures import ThreadPoolExecutor
-
         from app.clients.llm_factory import get_llm
 
+        timeout = _JUDGE_TIMEOUT_SEC
+
         def _ask() -> str:
-            # HTMemvid's local factory is get_llm(feature) only: no usage accounting was
-            # ported from StudyMap (S6-PD-001). Passing StudyMap's usage kwargs raised
-            # TypeError here, so every borderline judge silently became a miss.
-            llm = get_llm("chat")
+            # HTMemvid's local factory is get_llm(feature[, timeout]) only: no usage
+            # accounting was ported from StudyMap (S6-PD-001). Passing StudyMap's usage
+            # kwargs raised TypeError here, so every borderline judge silently became a miss.
+            llm = get_llm("chat", timeout=timeout)
             resp = llm.invoke(_JUDGE_PROMPT.format(cached_q=cached_q[:300], new_q=new_q[:300]))
             return str(getattr(resp, "content", None) or resp)
 
-        with ThreadPoolExecutor(max_workers=1) as ex:
-            raw = ex.submit(_ask).result(timeout=_JUDGE_TIMEOUT_SEC)
+        try:
+            fut = _get_judge_executor().submit(_ask)
+        except BaseException:
+            _judge_slots.release()
+            raise
+        fut.add_done_callback(lambda _f: _judge_slots.release())
+        try:
+            raw = fut.result(timeout=max(0.0, deadline - time.monotonic()))
+        except BaseException:
+            fut.cancel()
+            raise
         start, end = raw.find("{"), raw.rfind("}")
         data = json.loads(raw[start:end + 1])
         ok = bool(data.get("same_intent")) and bool(data.get("safe_to_reuse"))

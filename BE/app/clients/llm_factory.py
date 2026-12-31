@@ -316,12 +316,13 @@ def stream_chat_tokens(llm: Any, messages: list) -> Iterator[str]:
             yield piece
 
 
-def get_llm(feature: str = "chat") -> Any:
+def get_llm(feature: str = "chat", timeout: float | None = None) -> Any:
     """
     LLM chính cho chain (LangChain) — luôn dùng Ollama local.
     feature: 'chat' -> SLM_MODEL_CHAT (mặc định qwen3.5:9b)
+    timeout: HTTP timeout (giây) cho request tới Ollama; None = mặc định của client.
     """
-    return _ollama_chat_llm(None, feature, None)
+    return _ollama_chat_llm(None, feature, None, timeout=timeout)
 
 
 _emb_instance: Any = None

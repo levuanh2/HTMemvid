@@ -53,6 +53,13 @@ def test_path_and_backslash_stripped():
     assert canonical_source_stem("/data/input/My Report.pdf") == "my_report_pdf"
 
 
+def test_windows_unc_and_mixed_generated_video_paths():
+    expected = canonical_source_stem("Báo cáo.pdf")
+    assert canonical_source_stem(r"\\server\share\Báo cáo.pdf") == expected
+    assert canonical_source_stem(r"C:\data/videos\Báo_cáo_pdf_20260628_120000.mp4") == expected
+    assert canonical_source_stem(r"video\Báo_cáo_pdf_20260628_120000.mp4") == expected
+
+
 def test_mp4_named_document_not_overstripped():
     # File tài liệu tên thật là 'clip.mp4' (không có timestamp) → KHÔNG bị coi là
     # container; '.mp4' fold thành '_mp4', khớp chunk "clip_mp4".

@@ -19,10 +19,10 @@ cp .env.example .env
 pip install -U python-dotenv
 ```
 
-Các package liên quan đến embedding model (đã có trong `requirements.txt`):
+Cài theo `requirements.txt` để giữ đúng bộ phiên bản Torch, Transformers và Sentence Transformers. Không dùng `pip install -U` riêng các package model vì có thể phá cặp phiên bản CPU đã kiểm thử:
 
 ```bash
-pip install -U sentence-transformers transformers accelerate langchain-huggingface
+python -m pip install -r requirements.txt
 ```
 
 ## Đổi Embedding Model

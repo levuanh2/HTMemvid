@@ -52,3 +52,8 @@ Môi trường test: Python 3.11 (như CI), `pip install -r BE/requirements.txt`
 Chạy `python scripts/build_proto.py` trước khi chạy test gRPC. Trên `main`: 644 test qua,
 2 hỏng sẵn (`test_source_id::test_path_and_backslash_stripped`, được lát 2 sửa, và
 `test_summary_ownership::test_owner_generate_cache_hit`).
+
+Ghi chú phụ thuộc (31/12): thử mang riêng `llm_cache` + `evidence_parity` thì 23 test cũ
+(`test_llm_cache`, `test_single_flight`) hỏng, vì API cache của StudyMap đòi phạm vi (scope)
+và epoch, kéo theo `query_graph` và `main.py`. Nên lát 5-6 phải dựng trên kết quả lát 3-4
+(Dot Business, xem issue #30), không làm song song từng file.

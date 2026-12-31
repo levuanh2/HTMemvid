@@ -82,22 +82,49 @@ def test_generate_foreign_source_403(be, client, monkeypatch):
     assert r.status_code == 403
 
 
-def test_owner_generate_cache_hit(be, client, monkeypatch):
-    from app.domains.summary import store
+@pytest.mark.parametrize("mode", ["standard", "study"])
+def test_owner_generate_cache_hit(be, client, monkeypatch, tmp_path, mode):
+    # Exercise the actual hash helper and owner-scoped SQLite lookup; only the
+    # document collector and asynchronous dispatch are synthetic.
+    store = _store(monkeypatch, tmp_path)
     monkeypatch.setattr(be, "_load_source_registry", lambda: {"idA": {"source_stem": "doc_a", "user_id": "userA"}})
-    monkeypatch.setattr(be, "_summary_input_and_hash", lambda s, m: ({"chunks": [1]}, "h" * 64))
-    rec = _rec()
-    monkeypatch.setattr(store, "get_by_hash",
-                        lambda h, user_id=None, enforce_owner=False: rec if user_id == "userA" else None)
+    mm = {"sources": ["doc_a"], "chunks": [{"text": "Example text", "heading_path": "Heading"}]}
+    monkeypatch.setattr(be, "collect_mindmap_input", lambda path, sources: mm)
+    _, content_hash = be._summary_input_and_hash(["doc_a"], "medium", mode)
+    rec = {**_rec(h=content_hash), "mode": mode}
+    store.save_record(rec, user_id="userA")
+    starts = []
+
+    def fake_start(sources, mm_input, h, length_mode, requested_mode):
+        starts.append((sources, h, length_mode, requested_mode, be._current_user_id()))
+        return "jid"
+
+    monkeypatch.setattr(be, "_start_summary_job", fake_start)
+    payload = {"sources": ["doc_a"]}
+    if mode == "study":
+        payload["mode"] = mode  # missing mode exercises the standard default
     _protect(be, monkeypatch, "userA", on=True)
-    r = client.post("/generate-summary", json={"sources": ["doc_a"]})
+    r = client.post("/generate-summary", json=payload)
     assert r.status_code == 200 and r.get_json()["cached"] is True
-    # a different owner does NOT hit A's cached record (would start a job → 202)
+    assert r.get_json()["result"]["id"] == rec["id"]
+    assert r.get_json()["result"]["mode"] == mode
+    assert starts == []  # a hit must not dispatch generation
+
+    # Same owner, same chunks, different mode: must not return the stale mode.
+    other_mode = "study" if mode == "standard" else "standard"
+    _, other_hash = be._summary_input_and_hash(["doc_a"], "medium", other_mode)
+    assert other_hash != content_hash
+    r = client.post("/generate-summary", json={**payload, "mode": other_mode})
+    assert r.status_code == 202 and r.get_json()["job_id"] == "jid"
+    assert starts == [(["doc_a"], other_hash, "medium", other_mode, "userA")]
+
+    # A different owner with the same hash must miss the actual SQLite row.
     _protect(be, monkeypatch, "userB", on=True)
     monkeypatch.setattr(be, "_load_source_registry", lambda: {"idB": {"source_stem": "doc_a", "user_id": "userB"}})
-    monkeypatch.setattr(be, "_start_summary_job", lambda *a: "jid")
-    r = client.post("/generate-summary", json={"sources": ["doc_a"]})
-    assert r.status_code == 202  # no cross-user reuse → job started
+    r = client.post("/generate-summary", json=payload)
+    assert r.status_code == 202 and r.get_json()["job_id"] == "jid"
+    assert starts[-1] == (["doc_a"], content_hash, "medium", mode, "userB")
+    assert len(starts) == 2
 
 
 # ---- status / cancel owner isolation ---------------------------------------

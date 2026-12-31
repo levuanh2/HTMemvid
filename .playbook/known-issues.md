@@ -1,5 +1,12 @@
 # Known Issues
 
+## (31-12-2026) Regression test ownership summary bị lệch chữ ký helper
+
+- **Triệu chứng:** clean checkout, `test_owner_generate_cache_hit` trả HTTP 500 thay vì 200.
+- **Root cause:** route đã truyền `mode` vào `_summary_input_and_hash`, nhưng test ownership còn mock hai tham số. Lỗi ở fixture, không phải bằng chứng route thật lỗi hoặc rò dữ liệu.
+- **Fix:** chạy helper hash thật và SQLite owner lookup thật với chunk tổng hợp; chỉ giả collector và dispatch. Hai mode phải khác hash; cache đúng owner hit không dispatch, khác mode/owner bắt buộc miss và dispatch đúng thông tin.
+- **Prevention:** không mock helper nội bộ nếu có thể chạy thuần; chạy full suite offline sau `python scripts/build_proto.py` để không bỏ sót test do thiếu protobuf generated.
+
 ## (ĐÃ SỬA 2026-07-17) Huỷ tóm tắt kẹt "Đang huỷ… (36%)" mãi — cancel job không còn executor + FE poller không biết "interrupted"
 
 - **Triệu chứng:** Đang tạo tóm tắt, bấm Huỷ → chip kẹt "Đang huỷ… (36%)" vĩnh viễn, %

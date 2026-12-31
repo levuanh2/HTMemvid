@@ -1,5 +1,12 @@
 # Known Issues
 
+## (31-12-2026) Regression test ownership summary bị lệch chữ ký helper
+
+- **Triệu chứng:** clean checkout, `test_owner_generate_cache_hit` trả HTTP 500 thay vì 200.
+- **Root cause:** route đã truyền `mode` vào `_summary_input_and_hash`, nhưng test ownership còn mock hai tham số. Lỗi ở fixture, không phải bằng chứng route thật lỗi hoặc rò dữ liệu.
+- **Fix:** chạy helper hash thật và SQLite owner lookup thật với chunk tổng hợp; chỉ giả collector và dispatch. Hai mode phải khác hash; cache đúng owner hit không dispatch, khác mode/owner bắt buộc miss và dispatch đúng thông tin.
+- **Prevention:** không mock helper nội bộ nếu có thể chạy thuần; chạy full suite offline sau `python scripts/build_proto.py` để không bỏ sót test do thiếu protobuf generated.
+
 ## (ĐÃ SỬA 2026-07-17) Huỷ tóm tắt kẹt "Đang huỷ… (36%)" mãi — cancel job không còn executor + FE poller không biết "interrupted"
 
 - **Triệu chứng:** Đang tạo tóm tắt, bấm Huỷ → chip kẹt "Đang huỷ… (36%)" vĩnh viễn, %
@@ -467,3 +474,10 @@
 - **Tham chiếu code:** `FE/src/components/mindmap/MindElixirView.jsx` (banner generating, dòng có
   comment "Honest mitigation"), `FE/src/components/Layout/SidebarRight.jsx::handleMindmapDone`.
 
+
+## Transformers mới vô hiệu hóa Torch 2.5.1 CPU dù pip check thành công
+
+- **Triệu chứng:** cài sạch Python 3.11 với requirements tại `9c157f6`: `torch==2.5.1+cpu`, `transformers==5.27.1`, `sentence-transformers==6.3.0`, `pip check` OK nhưng `transformers.utils.is_torch_available()` trả `False`; import `sentence_transformers` lỗi `NameError: name 'nn' is not defined`.
+- **Nguyên nhân:** Transformers mới yêu cầu Torch >= 2.6 ở kiểm tra runtime; metadata dependency không đảm bảo import model thành công.
+- **Cách xử lý:** giữ Torch CPU và toàn bộ pin LangGraph/Windows hiện có, pin `transformers==5.18.0`, `sentence-transformers==6.3.0` theo cặp đã thử. Không bỏ `use_safetensors=True`, không tải checkpoint pickle hoặc hạ kiểm tra an toàn. Đây là xử lý tương thích, không phải khẳng định Torch 2.5.1 đã hết CVE.
+- **Verify:** `cd BE && python -m pip check && python -m pytest -q tests/test_model_dependency_compat.py`. Test tạo model BERT và tokenizer nhỏ tại chỗ, nạp safetensors offline qua `LateChunkEncoder.warmup()`, chạy encode và late-chunk forward, kiểm tra thiếu weights phải thất bại. Không đo chất lượng BGE-M3, không tải weights thật, không chứng minh native Windows hay production readiness.

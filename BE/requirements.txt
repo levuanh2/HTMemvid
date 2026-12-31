@@ -45,12 +45,14 @@ qrcode[pil]
 requests
 scikit-learn
 scipy
-sentence-transformers
+# Keep the model stack paired with CPU torch 2.5.1; see .playbook/known-issues.md.
+sentence-transformers==6.3.0
 mammoth
 markdownify
 # Torch (CPU-only) để tránh kéo CUDA toolkit trong Docker
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.5.1+cpu
 tqdm
-transformers
+# Newer transformers can disable torch 2.5.1 at import despite pip check passing.
+transformers==5.18.0
 sentencepiece>=0.2.0   # tokenizer cho mDeBERTa NLI (DebertaV2) — leaf dep, không chạm langgraph; chỉ cần khi NLI_ENABLED=1

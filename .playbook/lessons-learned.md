@@ -177,6 +177,8 @@ smoke-verified trên stack `memvid_auth_smoke` rebuild từ code mới.
   trước khi tới handler). Không sửa auth env (ngoài phạm vi). Mock route đã cập nhật đúng chữ ký mới
   (`_summary_input_and_hash(sources, length_mode, mode)`, `_start_summary_job(..., length_mode, mode)`).
 
+- **Regression bổ sung (31-12-2026):** test ownership cũng cần đi qua hợp đồng ba tham số của route. Thay mock hash hai tham số bằng helper thật và SQLite tạm; kiểm tra cache hit/miss theo cả owner và mode, không nới assertion HTTP. Đây là sửa kiểm thử, không thay runtime.
+
 ## Summary v3 Phase 2 (2026-07-16): source pointer suy DETERMINISTIC từ metadata chunk, KHÔNG từ LLM
 
 - **Root cause / bối cảnh:** summary section chỉ có `chunk_refs` (id) — không đủ metadata để FE
@@ -726,3 +728,8 @@ smoke-verified trên stack `memvid_auth_smoke` rebuild từ code mới.
   4. Test round-trip PURE (không import thư viện thật) phải cover: giữ nguyên note/chunk_refs/kind
      của node sống qua vòng record→adapter→record; node mới → default đúng; node xoá không rò lại;
      node mồ côi/root-thừa được rescue chứ không mất tích.
+
+## Baseline qualification: import/health smoke is not a regression gate (2027-01-01)
+
+- Root cause: the original hosted workflow did not run the backend or frontend regression suites. Individual PRs could have green smoke checks while the composed baseline retained the source-ID, summary-fixture or CPU-model import failures.
+- Prevention: compose the independently reviewed #25/#26/#29/#32 changes, preserve the existing import/health and Docker jobs, and run a separate Python 3.11 unit/component job with generated gRPC bindings, `pip check`, isolated data and offline fixtures (`bash BE/scripts/run_offline_tests.sh`); the guard is Python-level, not OS isolation. The full suite includes the tiny real local safetensors warmup and missing-weight control; load testing remains opt-in. Run Node 24 lockfile install, Vitest and Vite build separately. Do not infer real-model quality, paired QR recovery, deployment, or release approval from these gates.

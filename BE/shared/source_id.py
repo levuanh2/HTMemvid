@@ -29,7 +29,6 @@ Ví dụ (đều ra "my_report_pdf"):
 
 from __future__ import annotations
 
-import os
 import re
 import unicodedata
 
@@ -50,9 +49,8 @@ def canonical_source_stem(name: str) -> str:
     s = (name or "").strip()
     if not s:
         return ""
-    # 1) basename
-    if "/" in s or "\\" in s:
-        s = os.path.basename(s)
+    # 1) basename: both Windows and POSIX separators, independent of host OS.
+    s = s.replace("\\", "/").rsplit("/", 1)[-1]
     # 2) NFC (ổn định, giữ dấu)
     s = unicodedata.normalize("NFC", s)
     # 3) chỉ bỏ '.mp4' khi là container ta tạo (có timestamp) — giữ '.mp4' của

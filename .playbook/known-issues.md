@@ -15,6 +15,17 @@
   symlink, file hợp lệ vẫn bị xoá, helper). Trên code cũ 3/5 test hỏng.
 - **Prevention:** mọi path lấy từ registry, index.json hay request trước khi `unlink`/`rmtree`
   phải qua `_contained_path` với đúng thư mục gốc. Không tin `filename` hiển thị là tên an toàn.
+- **Lần 2 (DELETE-PD-001, Personal Dot):** kiểm thư mục gốc chưa đủ. `_delete_input_file` thử
+  CẢ `input_path` lẫn `INPUT_DIR/filename`. Tải lên `a:b.pdf` (lưu thành `a_b.pdf`) rồi tải
+  `a_b.pdf` (lưu thành `a_b_2.pdf`, tên hiển thị vẫn `a_b.pdf`); xoá source thứ hai thì nhánh
+  dự phòng xoá luôn file của source thứ nhất. Đã tái hiện trên 47f4acc.
+  **Fix:** `_input_file_target` chọn đúng MỘT file: có `input_path` thì chỉ dùng nó; chỉ entry
+  cũ không có `input_path` mới đoán theo `filename`, và nếu file đó thuộc source khác trong
+  registry thì không xoá (`skipped`). `_delete_input_file_outcome` trả
+  `deleted|missing|skipped|failed`; `/sources/<id>` trả thêm `input_file_outcome`, path bị từ
+  chối giờ báo False thay vì True. `/delete-source` dọn registry qua cùng helper.
+  **Prevention:** xoá theo binding đã lưu, không theo tên suy ra; nhánh dự phòng phải kiểm
+  không có chủ nào khác.
 
 
 ## (ĐÃ SỬA 2026-07-17) Huỷ tóm tắt kẹt "Đang huỷ… (36%)" mãi — cancel job không còn executor + FE poller không biết "interrupted"

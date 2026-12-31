@@ -36,6 +36,9 @@ def base_env(monkeypatch, **flags):
     # get_reranker()/get_nli() → nếu không có SKIP_MODEL_LOAD sẽ kéo CrossEncoder/
     # mDeBERTa thật. Test nào cần engine thật (warmup) sẽ tự bật lại "0".
     monkeypatch.setenv("SKIP_MODEL_LOAD", "1")
+    # D3: auth-off whole-corpus is an explicit benchmark-only mode. These graph tests
+    # exercise node mechanics in that mode; owner-scoped tests use user_state().
+    monkeypatch.setenv("QUERY_LEGACY_WHOLE_CORPUS", "1")
     for k, v in {
         "CRAG_ENABLED": "0",
         "HITL_ENABLED": "0",

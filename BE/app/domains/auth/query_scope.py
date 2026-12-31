@@ -5,6 +5,8 @@ caller, not request-body ownership. No anonymous/public corpus is represented he
 """
 from __future__ import annotations
 
+import os
+
 from typing import Any, Iterable, Mapping, Optional, Sequence
 from pathlib import Path
 
@@ -61,6 +63,11 @@ def _parse(raw):
     return scope
 
 
+def legacy_whole_corpus_enabled() -> bool:
+    """Benchmark-only switch for the baseline whole-corpus query path. Off by default."""
+    return (os.getenv("QUERY_LEGACY_WHOLE_CORPUS", "0") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def check_state_scope(state: Mapping[str, Any], *, auth_required: bool,
                       public_scope_required: bool = False):
     if public_scope_required:
@@ -68,11 +75,14 @@ def check_state_scope(state: Mapping[str, Any], *, auth_required: bool,
     raw = state.get("authorized_scope")
     must = bool(auth_required) or (state.get("cache_scope") or "public") != "public"
     if raw is None:
-        # Slice 6b: same rule as StudyMap's graph. With auth off and the shared
-        # "public" cache scope (HTMemvid's default single-user mode, and the behaviour of
-        # baseline 9c157f68) the graph keeps the whole-corpus path. Anything keyed to a
-        # user, or any deployment that enforces auth, still fails closed here.
-        return (None, SCOPE_MISSING) if must else (None, None)
+        # D3 (Anh): with auth off, fail closed. The whole-corpus path of baseline
+        # 9c157f68 exists only as an explicit, non-serving benchmark mode
+        # (QUERY_LEGACY_WHOLE_CORPUS=1), for the paired legacy/modular comparison.
+        # Anything keyed to a user, or any deployment that enforces auth, fails closed
+        # whatever the flag says.
+        if must or not legacy_whole_corpus_enabled():
+            return None, SCOPE_MISSING
+        return None, None
     try:
         scope = _parse(raw)
     except (ValueError, TypeError):

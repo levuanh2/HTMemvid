@@ -132,3 +132,56 @@ def test_stalled_calls_cannot_pile_up_and_next_request_recovers(live_judge, monk
     monkeypatch.setattr(llm_cache, "_JUDGE_TIMEOUT_SEC", 1.0)
     assert llm_cache.judge_reuse("a", "b") is True
     assert spare.calls == 1
+
+
+def test_real_local_client_gets_finite_transport_timeout():
+    """S6-PD-002: the timeout must reach the installed ChatOllama's HTTP clients.
+
+    Constructs the real client only (no network, no inference)."""
+    pytest.importorskip("langchain_ollama")
+    llm = llm_factory.get_llm("chat", timeout=0.05)
+    sync_t = llm._client._client.timeout
+    async_t = llm._async_client._client.timeout
+    for t in (sync_t, async_t):
+        assert t.connect == 0.05 and t.read == 0.05
+    no_t = llm_factory.get_llm("chat")
+    assert no_t._client._client.timeout.read != 0.05
+
+
+def test_stalled_local_server_releases_worker(monkeypatch):
+    """S6-PD-002: with the real client against a local server that never answers,
+    the request returns at the deadline and the worker ends on the transport timeout."""
+    pytest.importorskip("langchain_ollama")
+    import socket
+    import threading
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    held = []
+    stop = threading.Event()
+
+    def _accept():
+        srv.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+                held.append(conn)  # read nothing, answer nothing
+            except OSError:
+                continue
+    t = threading.Thread(target=_accept, daemon=True)
+    t.start()
+    try:
+        _wait_for_free_slots()
+        monkeypatch.delenv("SKIP_MODEL_LOAD", raising=False)
+        monkeypatch.setenv("OLLAMA_HOST", f"http://127.0.0.1:{srv.getsockname()[1]}")
+        monkeypatch.setattr(llm_cache, "_JUDGE_TIMEOUT_SEC", 0.2)
+        t0 = time.monotonic()
+        assert llm_cache.judge_reuse("a", "b") is False
+        assert time.monotonic() - t0 < 1.0
+        _wait_for_free_slots(limit=3.0)  # worker freed by the transport timeout
+    finally:
+        stop.set()
+        for c in held:
+            c.close()
+        srv.close()

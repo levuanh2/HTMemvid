@@ -218,8 +218,11 @@ def _ollama_chat_llm(model: str | None, feature: str, options: dict | None, time
     # Nếu không truyền, HTTP request có thể treo vĩnh viễn nếu Ollama không respond.
     # ThreadPoolExecutor.fut.result(timeout=x) chỉ kill thread sau x giây,
     # NHƯNG HTTP request bên trong vẫn tiếp tục chạy và chiếm tài nguyên.
+    # langchain-ollama 0.3.x has no `timeout` field (it is silently dropped); the HTTP
+    # timeout goes to both the sync and async ollama clients through client_kwargs
+    # (S6-PD-002: verified on the real client, not only on a faked factory).
     if timeout is not None and timeout > 0:
-        kw["timeout"] = timeout
+        kw["client_kwargs"] = {"timeout": float(timeout)}
     
     return ChatOllama(**kw)
 

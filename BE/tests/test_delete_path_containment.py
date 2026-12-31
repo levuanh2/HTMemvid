@@ -112,3 +112,27 @@ def test_outcomes_are_reported(dirs):
     (inp / "dir.pdf").mkdir()
     assert main._delete_input_file_outcome("x", {"input_path": str(inp / "dir.pdf")}, {}) == "skipped"
     assert (inp / "dir.pdf").is_dir()
+
+
+def test_delete_source_reports_input_file_outcomes(client, dirs, monkeypatch, tmp_path):
+    """Legacy /delete-source must disclose skipped/failed input-file cleanup."""
+    import json as _json
+    _, inp, _ = dirs
+    mine = inp / "doc_a.pdf"
+    mine.write_bytes(b"A")
+    meta = tmp_path / "index.json"
+    meta.write_text(_json.dumps({"1": {"video": "videos/doc_a.mp4", "source_stem": "doc_a"}}))
+    reg = {
+        "idA": {"filename": "doc_a.pdf", "source_stem": "doc_a", "input_path": str(mine)},
+        "idX": {"filename": "doc_a.pdf", "source_stem": "doc_a",
+                "input_path": str(tmp_path / "outside.pdf")},
+    }
+    monkeypatch.setattr(main, "INDEX_META_JSON_PATH", meta)
+    monkeypatch.setattr(main, "_load_source_registry", lambda: dict(reg))
+    monkeypatch.setattr(main, "_save_source_registry", lambda r: None)
+    monkeypatch.setattr(main, "delete_source_from_index", lambda stored: None)
+    monkeypatch.setattr(main, "_auth_protect_enabled", lambda: False)
+    resp = client.post("/delete-source", json={"video": "doc_a"})
+    assert resp.status_code == 200
+    assert resp.get_json()["input_file_outcomes"] == {"idA": "deleted", "idX": "skipped"}
+    assert not mine.exists()

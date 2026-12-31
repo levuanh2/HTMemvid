@@ -2957,12 +2957,13 @@ def delete_source():
                     print("Could not delete video file:", cand, e)
 
         # Dọn registry: bỏ entry cùng canonical stem (+ xóa file input gốc).
+        input_outcomes: Dict[str, str] = {}
         try:
             reg = _load_source_registry()
             to_del = [sid for sid, info in reg.items()
                       if _normalize_video_stem(info.get('source_stem') or info.get('filename') or '') == target_stem]
             for sid in to_del:
-                _delete_input_file_outcome(sid, reg[sid], reg)
+                input_outcomes[sid] = _delete_input_file_outcome(sid, reg[sid], reg)
             for sid in to_del:
                 reg.pop(sid, None)
             if to_del:
@@ -2980,7 +2981,9 @@ def delete_source():
         except Exception as e:
             print("summary store cleanup failed:", e)
 
-        return jsonify({'message': 'Deleted', 'removed': removed_total})
+        # Kết quả xoá file gốc theo từng source: skipped/failed được báo ra, không nuốt.
+        return jsonify({'message': 'Deleted', 'removed': removed_total,
+                        'input_file_outcomes': input_outcomes})
 
     except Exception as e:
         import traceback; traceback.print_exc()

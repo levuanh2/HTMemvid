@@ -23,7 +23,8 @@
   cũ không có `input_path` mới đoán theo `filename`, và nếu file đó thuộc source khác trong
   registry thì không xoá (`skipped`). `_delete_input_file_outcome` trả
   `deleted|missing|skipped|failed`; `/sources/<id>` trả thêm `input_file_outcome`, path bị từ
-  chối giờ báo False thay vì True. `/delete-source` dọn registry qua cùng helper.
+  chối giờ báo False thay vì True. `/delete-source` dọn registry qua cùng helper và trả
+  `input_file_outcomes` theo từng source (không nuốt `skipped`/`failed`).
   **Prevention:** xoá theo binding đã lưu, không theo tên suy ra; nhánh dự phòng phải kiểm
   không có chủ nào khác.
 

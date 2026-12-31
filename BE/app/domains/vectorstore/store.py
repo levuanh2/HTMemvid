@@ -275,10 +275,84 @@ def embedding_identity() -> dict:
         return {"embedding_provider": "fixture", "embedding_model_name": "FakeEmbeddings",
                 "embedding_strategy": "fake"}
     late = (os.getenv("LATE_CHUNKING", "1") or "").strip().lower() in ("1", "true", "yes", "on")
-    return {"embedding_provider": "local",
-            "embedding_model_name": os.getenv("EMBEDDING_MODEL_NAME") or
-                ("BAAI/bge-m3" if late else DEFAULT_EMBEDDING_MODEL_NAME),
+    if not late and (os.getenv("LLM_GATEWAY_ADDR") or "").strip():
+        # Remote encoder's real space is not established by its requested model name.
+        return dict.fromkeys(INDEX_IDENTITY_KEYS)
+    name = os.getenv("EMBEDDING_MODEL_NAME") or ("BAAI/bge-m3" if late else DEFAULT_EMBEDDING_MODEL_NAME)
+    if late:
+        name = name.strip() or "BAAI/bge-m3"
+    return {"embedding_provider": "local", "embedding_model_name": name,
             "embedding_strategy": "mean_late" if late else "encode"}
+
+
+def _complete_identity(value) -> bool:
+    return (isinstance(value, dict) and set(value) == set(INDEX_IDENTITY_KEYS)
+            and all(isinstance(v, str) and v.strip() for v in value.values()))
+
+
+def _actual_encoder_identity(encoder) -> dict | None:
+    """Identify the encoder actually used, rather than stamping the env onto vectors.
+
+    A gateway/unknown adapter cannot prove its embedding space here.
+    LateChunkEncoder.encode and the late-span path share the same model/mean pooling.
+    """
+    from app.clients.llm_factory import LateChunkEmbeddings, LangChainEmbeddingAdapter
+    from app.domains.ingest.late_chunk import LateChunkEncoder
+    from langchain_core.embeddings.fake import FakeEmbeddings
+
+    if isinstance(encoder, LangChainEmbeddingAdapter):
+        encoder = get_embeddings()
+    if isinstance(encoder, LateChunkEmbeddings):
+        encoder = encoder._enc
+    if isinstance(encoder, LateChunkEncoder):
+        return {"embedding_provider": "local", "embedding_model_name": encoder.model_name,
+                "embedding_strategy": "mean_late"}
+    if isinstance(encoder, FakeEmbeddings):
+        return {"embedding_provider": "fixture", "embedding_model_name": "FakeEmbeddings",
+                "embedding_strategy": "fake"}
+    from langchain_huggingface import HuggingFaceEmbeddings
+    if isinstance(encoder, HuggingFaceEmbeddings):
+        return {"embedding_provider": "local", "embedding_model_name": encoder.model_name,
+                "embedding_strategy": "encode"}
+    return None
+
+
+def _precomputed_identity(value: dict | None) -> dict | None:
+    """Caller supplies the actual producer identity at generation time, not append time.
+
+    Legacy untyped vectors remain UNKNOWN; they cannot be added to a known index.
+    """
+    if value is None:
+        return None
+    if not _complete_identity(value) or value["embedding_provider"] not in ("local", "fixture"):
+        raise IndexIdentityMismatch("invalid_precomputed_embedding_identity")
+    return dict(value)
+
+
+def _append_identity(meta: dict, incoming: dict | None, *, existing: bool) -> dict:
+    recorded = index_identity(meta)
+    if _complete_identity(recorded):
+        if not _complete_identity(incoming):
+            raise IndexIdentityMismatch("precomputed_or_encoder_identity_required")
+        mismatch = check_index_identity(meta, expected=incoming)
+        if mismatch:
+            raise IndexIdentityMismatch(mismatch)
+        return recorded
+    if existing or any(isinstance(k, str) and k.isdigit() for k in meta):
+        # No amount of new known vectors proves the identity of older unknown rows.
+        return recorded
+    return incoming if _complete_identity(incoming) else dict.fromkeys(INDEX_IDENTITY_KEYS)
+
+
+def _read_append_meta() -> dict:
+    """Do not mutate historical metadata while validating a prospective append."""
+    if not Path(META_PATH).exists():
+        return {}
+    with open(META_PATH, encoding="utf-8") as f:
+        result = json.load(f)
+    if not isinstance(result, dict):
+        raise IndexIdentityMismatch("existing_index_metadata_invalid")
+    return result
 
 
 def index_identity(meta=None) -> dict:
@@ -296,7 +370,7 @@ def check_index_identity(meta=None, *, expected=None) -> Optional[str]:
     encoder; do not silently relabel or claim compatibility from that field.
     """
     actual = index_identity(meta)
-    if not all(actual.values()):
+    if not _complete_identity(actual):
         return None
     expected = embedding_identity() if expected is None else expected
     wrong = [key for key in INDEX_IDENTITY_KEYS if actual[key] != expected.get(key)]
@@ -378,13 +452,13 @@ def load_vectorstore(use_cache: bool = False) -> Optional[FAISS]:
     pkl = vs_dir / "index.pkl"
     if not pkl.exists():
         return None
+    if check_index_identity():
+        return None
     key = _vs_cache_key() if use_cache else None
     if use_cache and key is not None:
         with _VS_CACHE_LOCK:
             if _VS_CACHE["key"] == key and _VS_CACHE["vs"] is not None:
                 return _VS_CACHE["vs"]
-    if check_index_identity():
-        return None
     try:
         vs = FAISS.load_local(str(vs_dir), get_embeddings(), allow_dangerous_deserialization=True)
     except Exception:
@@ -403,6 +477,7 @@ def append_chunks_to_lc_index(
     custom_metadata: Optional[List[Dict[str, Any]]] = None,
     batch_size: int = 32,
     embeddings: Optional[Any] = None,
+    *, vector_identity: dict | None = None,
 ) -> List[int]:
     if embeddings is None and _skip_faiss_in_ci():
         print("[vector_store] Skipped append (CI mode)")
@@ -410,7 +485,7 @@ def append_chunks_to_lc_index(
     if not chunks:
         return []
 
-    meta = _load_meta()
+    meta = _read_append_meta()
     existing_ids: List[int] = []
     for k in (meta or {}).keys():
         if isinstance(k, str) and k.isdigit():
@@ -429,29 +504,44 @@ def append_chunks_to_lc_index(
         docs.append(Document(page_content=chunk, metadata=md))
 
     emb = get_embeddings()
+    actual_identity = _actual_encoder_identity(emb)
+    incoming = _precomputed_identity(vector_identity) if embeddings is not None else actual_identity
+    if embeddings is None and vector_identity is not None:
+        raise IndexIdentityMismatch("identity_only_for_precomputed_vectors")
+    if embeddings is not None and incoming is not None and incoming != actual_identity:
+        raise IndexIdentityMismatch("precomputed_query_encoder_identity_mismatch")
+    stored_identity = _append_identity(meta, incoming, existing=Path(INDEX_PATH).exists())
     os.makedirs(str(INDEX_DIR), exist_ok=True)
+
+    # Writer always loads fresh using the same encoder object above; reader's
+    # model-disabled guard cannot turn an existing precomputed LC index into a new one.
+    faiss_file, pkl_file = INDEX_DIR / "index.faiss", INDEX_DIR / "index.pkl"
+    vs_existing = None
+    if faiss_file.exists() or pkl_file.exists():
+        if not faiss_file.is_file() or not pkl_file.is_file():
+            raise IndexIdentityMismatch("existing_lc_index_unreadable")
+        try:
+            vs_existing = FAISS.load_local(str(INDEX_DIR), emb, allow_dangerous_deserialization=True)
+        except Exception as exc:
+            raise IndexIdentityMismatch("existing_lc_index_unreadable") from exc
 
     if embeddings is not None:
         # LATE CHUNKING: dùng vector precomputed; `emb` chỉ để embed query lúc truy vấn.
         vecs = np.asarray(embeddings, dtype="float32")
-        if vecs.shape[0] != len(chunks):
+        if vecs.ndim != 2 or vecs.shape[1] <= 0 or not np.isfinite(vecs).all() or vecs.shape[0] != len(chunks):
             raise ValueError(
-                f"embeddings count {vecs.shape[0]} != chunks {len(chunks)}"
+                f"invalid embeddings shape {vecs.shape} for {len(chunks)} chunks"
             )
         text_embeddings = list(zip(chunks, [v.tolist() for v in vecs]))
         metadatas = [d.metadata for d in docs]
-        vs_existing = load_vectorstore()
-        if vs_existing is None and (INDEX_DIR / "index.faiss").exists():
-            raise IndexIdentityMismatch("existing_lc_index_unreadable")
         if vs_existing is None:
             vs = FAISS.from_embeddings(text_embeddings, emb, metadatas=metadatas)
         else:
             vs = vs_existing
+            if vs.index.d != vecs.shape[1]:
+                raise IndexIdentityMismatch("existing_index_dimension_mismatch")
             vs.add_embeddings(text_embeddings, metadatas=metadatas)
     else:
-        vs_existing = load_vectorstore()
-        if vs_existing is None and (INDEX_DIR / "index.faiss").exists():
-            raise IndexIdentityMismatch("existing_lc_index_unreadable")
         if vs_existing is None:
             vs = FAISS.from_documents(docs, emb)
         else:
@@ -493,23 +583,13 @@ def append_chunks_to_lc_index(
 
 
     num_chunks = sum(1 for k in meta.keys() if isinstance(k, str) and k.isdigit())
-    model_name = MODEL_NAME
-    if embeddings is not None:
-        emb_dim = int(np.asarray(embeddings).shape[1])
-    else:
-        try:
-            # Dùng lại `emb` (get_embeddings module-level) — KHÔNG re-import trong hàm,
-            # vì `from ... import get_embeddings` ở đây sẽ shadow biến module-level →
-            # `emb = get_embeddings()` phía trên ném UnboundLocalError (lỗi đã gặp).
-            dummy = emb.embed_query("dim_check")
-            emb_dim = len(dummy)
-        except Exception:
-            emb_dim = 0
+    model_name = stored_identity.get("embedding_model_name")
+    emb_dim = int(vs.index.d)
     meta["__meta__"] = {
         "version": "1.1",
         "created_at": meta.get("__meta__", {}).get("created_at") or now,
         "num_chunks": num_chunks,
-        "embedding_model_name": model_name,
+        **stored_identity,
         "embedding_dim": emb_dim,
         "vector_backend": "langchain_faiss",
         "pooling": "mean_late" if embeddings is not None else "encode",
@@ -565,23 +645,19 @@ def rebuild_lc_index_from_meta(meta: Dict[str, Any]) -> None:
         )
 
     emb = get_embeddings()
+    actual_identity = _actual_encoder_identity(emb) or dict.fromkeys(INDEX_IDENTITY_KEYS)
     vs = FAISS.from_documents(docs, emb)
     keep = int(os.environ.get("FAISS_BACKUP_KEEP", "3"))
     _backup_dir_before_write(INDEX_DIR, keep=keep)
     vs.save_local(str(INDEX_DIR))
 
     num_chunks = len(pairs)
-    emb_dim = 0
-    try:
-        dummy = emb.embed_query("dim_check")
-        emb_dim = len(dummy)
-    except Exception:
-        pass
+    emb_dim = int(vs.index.d)
     meta["__meta__"] = {
         "version": "1.1",
         "created_at": meta.get("__meta__", {}).get("created_at") or datetime.now().isoformat(),
         "num_chunks": num_chunks,
-        "embedding_model_name": MODEL_NAME,
+        **actual_identity,
         "embedding_dim": emb_dim,
         "vector_backend": "langchain_faiss",
     }
@@ -670,12 +746,15 @@ def append_to_index(
     custom_metadata: List[Dict] = None,
     batch_size: int = 32,
     embeddings: Optional[Any] = None,
+    *, vector_identity: dict | None = None,
 ) -> List[int]:
     """Thêm chunk vào index.
 
     `embeddings` (LATE CHUNKING): mảng (n_chunks, dim) ĐÃ mean-pool sẵn ở chunk_node.
     Khi có, BỎ QUA encode lại (vector late-chunk không tái tạo được từ text chunk).
     Vì không cần model, đường này vẫn chạy dưới SKIP_MODEL_LOAD.
+    vector_identity mô tả producer tại thời điểm tạo vectors; thiếu identity giữ UNKNOWN,
+    không được append vào index đã có identity hoàn chỉnh.
     """
     if not chunks:
         return []
@@ -685,17 +764,18 @@ def append_to_index(
         return []
 
     if _use_lc_vector_store():
-        try:
-            return append_chunks_to_lc_index(chunks, video_name, custom_metadata, batch_size, embeddings)
-        except IndexIdentityMismatch:
-            raise
-        except Exception as exc:
-            print(f"[vector_store] LangChain vector store failed, fallback legacy FAISS: {exc}")
+        # Never fall through to a different backend after a failed LC write.
+        return append_chunks_to_lc_index(chunks, video_name, custom_metadata, batch_size,
+                                         embeddings, vector_identity=vector_identity)
 
     if embeddings is not None:
+        incoming = _precomputed_identity(vector_identity)
         embeds = np.asarray(embeddings, dtype="float32")
     else:
+        if vector_identity is not None:
+            raise IndexIdentityMismatch("identity_only_for_precomputed_vectors")
         model = _require_embedding_model()
+        incoming = _actual_encoder_identity(model)
         all_embeds = []
         for i in range(0, len(chunks), batch_size):
             batch = chunks[i : i + batch_size]
@@ -723,7 +803,7 @@ def append_to_index(
     dim = embeds.shape[1]
     print(f"[vector_store] append_to_index: model={MODEL_NAME} chunks={len(chunks)} embeds_shape={embeds.shape}")
 
-    meta = _load_meta()
+    meta = _read_append_meta()
 
     existing_ids: List[int] = []
     for k in (meta or {}).keys():
@@ -732,10 +812,8 @@ def append_to_index(
     next_id = max(existing_ids) + 1 if existing_ids else 0
     ids = np.arange(next_id, next_id + len(chunks), dtype="int64")
 
-    mismatch = check_index_identity(meta)
-    if mismatch:
-        raise IndexIdentityMismatch(mismatch)
     idx = _load_index(dim)
+    stored_identity = _append_identity(meta, incoming, existing=Path(INDEX_PATH).exists())
     idx.add_with_ids(embeds, ids)
     # PR#6: append ghi thẳng, không full-dir backup (xem append_chunks_to_lc_index).
     faiss.write_index(idx, INDEX_PATH)
@@ -775,7 +853,7 @@ def append_to_index(
         "version": "1.1",
         "created_at": meta.get("__meta__", {}).get("created_at") or now,
         "num_chunks": num_chunks,
-        "embedding_model_name": MODEL_NAME,
+        **stored_identity,
         "embedding_dim": dim,
         # mean_late: vector late-chunk (mean-pool theo span); encode: tự encode 1 vector/chunk.
         "pooling": "mean_late" if embeddings is not None else "encode",
@@ -971,6 +1049,7 @@ def rebuild_chunk_index(existing_meta: Dict[str, Dict] | None = None) -> None:
             print(f"[vector_store] LC rebuild failed, fallback legacy: {exc}")
 
     model = _require_embedding_model()
+    actual_identity = _actual_encoder_identity(model) or dict.fromkeys(INDEX_IDENTITY_KEYS)
 
     batch_size = 32
     all_embeds = []
@@ -1000,7 +1079,7 @@ def rebuild_chunk_index(existing_meta: Dict[str, Dict] | None = None) -> None:
         "version": "1.1",
         "created_at": meta.get("__meta__", {}).get("created_at") or datetime.now().isoformat(),
         "num_chunks": num_chunks,
-        "embedding_model_name": MODEL_NAME,
+        **actual_identity,
         "embedding_dim": dim,
     }
     _save_meta(meta)

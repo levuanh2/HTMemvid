@@ -284,3 +284,33 @@ def test_route_grant_cannot_be_replayed_after_same_stem_reassigned(corpus):
     _write(corpus["registry"], corpus["roster"])
     with pytest.raises(AllowlistError, match="scope_grant_changed"):
         _retr(corpus,expected_grant=grant).retrieve("alpha",selected_sources=list(scope.source_stems))
+
+
+def test_restored_video_row_recovers_without_derived_sqlite(corpus, monkeypatch):
+    # Initial source has only the QR pointer/digest for this row; no inline text.
+    video = _qr_video(corpus, monkeypatch, text="alpha QR independent recovery")
+    dest = corpus["root"] / "restored"
+    identity = {"embedding_provider":"fixture","embedding_model_name":"synthetic-2d",
+                "embedding_strategy":"encode"}
+    rebuild_owned_index(registry_path=corpus["registry"], index_dir=corpus["idx"],
+        video_root=corpus["videos"], user_id="A", destination=dest,
+        embed=lambda texts: [[2,0] for _ in texts], embedding_identity=identity)
+    verify_manifest(dest, owner_id="A")
+    # Deliberately damage only disposable derived cache, never the original snapshot.
+    (dest / "chunks.sqlite").unlink()
+    with pytest.raises(AllowlistError, match="snapshot_manifest_mismatch"):
+        verify_manifest(dest, owner_id="A")
+    snap = read_owner_index(registry_path=dest / "source_registry.json", index_dir=dest,
+        video_root=dest, user_id="A")
+    from app.domains.ingest import video_utils
+    calls = []
+    def actual_decode(path, frame):
+        calls.append((Path(path), frame))
+        return video_utils.decode_frame(path, frame)
+    assert read_owned_texts(snap, decode_frame=actual_decode)[101] == "alpha QR independent recovery"
+    assert calls == [(dest / "videos" / video.name, 0)]
+    assert not (dest / "chunks.sqlite").exists()
+    # Removing/corrupting video must not quietly fall back to any other source.
+    (dest / "videos" / video.name).write_bytes(b"not a video")
+    with pytest.raises(AllowlistError, match="owned_chunk_text_unavailable"):
+        read_owned_texts(snap, decode_frame=actual_decode)

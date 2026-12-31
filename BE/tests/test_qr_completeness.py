@@ -1,0 +1,145 @@
+"""QR-PD-004 / QR-PD-005 (Personal Dot on nckh/fix-qr-roundtrip).
+
+004: rebuilding from video treated a parent with missing parts as complete.
+005: a long line with no sentence break was silently dropped at encode.
+Real QR frames and real MP4 encode/decode throughout; only append_to_index is stubbed.
+"""
+import pytest
+
+cv2 = pytest.importorskip("cv2")
+pytest.importorskip("qrcode")
+
+import app.domains.ingest.chunk_processor as cp  # noqa: E402
+import app.domains.ingest.video_utils as vu  # noqa: E402
+import app.scripts.rebuild_index_from_video as rb  # noqa: E402
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    vdir = tmp_path / "videos"
+    vdir.mkdir()
+    monkeypatch.setattr(vu, "VIDEOS_DIR", str(vdir))
+    import app.domains.vectorstore.store as store
+    monkeypatch.setattr(store, "_load_meta", lambda: {})
+    monkeypatch.setenv("VIDEO_DIR", str(vdir))
+    monkeypatch.setenv("INDEX_DIR", str(tmp_path / "index"))
+    captured = {}
+
+    def _fake_append(chunks, video_name, custom_metadata, batch_size):
+        captured["chunks"] = list(chunks)
+        captured["meta"] = list(custom_metadata)
+    monkeypatch.setattr(rb, "append_to_index", _fake_append)
+    return vdir, captured
+
+
+# ---------------- QR-PD-005: encode never drops input ----------------
+
+LONG_CASES = {
+    "unbroken_ascii_4000": "x" * 4000,
+    "unbroken_vi_3000": "đ" * 3000,                      # 2-byte chars, no spaces
+    "mixed_line": ("MemVidX" + "ệ" * 900 + "/path/" * 200),  # no sentence end
+    "long_word_in_text": "Mở đầu. " + "y" * 5000 + " kết thúc.",
+}
+
+
+@pytest.mark.parametrize("name", list(LONG_CASES))
+def test_split_for_qr_is_lossless_and_bounded(name):
+    text = LONG_CASES[name]
+    parts = cp._split_for_qr(text, 1700)
+    assert "".join(parts) == text
+    assert all(len(p.encode("utf-8")) <= 1700 for p in parts)
+    assert all(p for p in parts)
+
+
+def test_long_unbroken_text_is_fully_encoded_and_decoded(env):
+    chunks = ["Đoạn ngắn.", "x" * 4000, "đ" * 2500 + " và " + "z" * 3000]
+    video_path, entries = cp.process_and_store_chunks(chunks, "doc.pdf", "2026-12-31", max_workers=1)
+    assert video_path
+    # Input oracle: every chunk accounted for, byte for byte.
+    for ci, chunk in enumerate(chunks):
+        assert "".join(e["text"] for e in entries if e["chunk_index"] == ci) == chunk
+    decoded = dict(vu.decode_video_qr(video_path))
+    assert len(decoded) == len(entries)
+    for e in entries:
+        assert decoded[e["frame_index"]] == e["text"]
+
+
+def test_qr_frame_failure_fails_the_ingest(env, monkeypatch):
+    real = cp._create_qr_frame
+    calls = {"n": 0}
+
+    def _flaky(text):
+        calls["n"] += 1
+        return (None, False) if calls["n"] == 2 else real(text)
+    monkeypatch.setattr(cp, "_create_qr_frame", _flaky)
+    with pytest.raises(ValueError, match="QR encode failed"):
+        cp.process_and_store_chunks(["một.", "hai.", "ba."], "doc.pdf", "2026-12-31", max_workers=1)
+
+
+# ---------------- QR-PD-004: rebuild never claims an incomplete set ----------------
+
+def _video_from_parts(vdir, payloads, name="manual"):
+    frames = []
+    for p in payloads:
+        frame, ok = cp._create_qr_frame(p)
+        assert ok
+        frames.append(frame)
+    return vu.save_qr_frames_to_video(frames, prefix=name)
+
+
+def _payload(pid, order, total, text, frame, frames):
+    head = cp._make_metadata_string(pid, order, total, "doc.pdf", "2026-12-31",
+                                    cp._compute_checksum(text), frame=frame, frames=frames,
+                                    fmt=cp.QR_PAYLOAD_FORMAT)
+    return head + " " + text
+
+
+def test_missing_middle_part_refuses_rebuild(env):
+    vdir, captured = env
+    # Parent 1 declares 3 parts; part 2 is lost (frame 1 of 3 never written).
+    _video_from_parts(vdir, [_payload("1", 1, 3, "Phần một. ", 0, 3),
+                             _payload("1", 3, 3, "Phần ba.", 2, 3)])
+    with pytest.raises(rb.IncompleteRebuildError) as ei:
+        rb.rebuild_faiss_index_from_videos()
+    rep = ei.value.report
+    assert rep["num_incomplete"] == 1 and rep["incomplete"][0]["reason"].startswith("missing_parts")
+    assert "chunks" not in captured, "nothing may be written on refusal"
+
+
+def test_missing_final_frame_and_whole_parent_detected(env):
+    vdir, captured = env
+    # Parent 1 complete (1 part); parent 2 (frame 1 of 2) lost entirely.
+    _video_from_parts(vdir, [_payload("1", 1, 1, "Còn nguyên.", 0, 2)])
+    with pytest.raises(rb.IncompleteRebuildError) as ei:
+        rb.rebuild_faiss_index_from_videos()
+    assert ei.value.report["num_missing_frames"] == 1
+    assert "chunks" not in captured
+
+
+def test_allow_partial_rebuilds_only_complete_parents_and_says_so(env):
+    vdir, captured = env
+    _video_from_parts(vdir, [_payload("1", 1, 1, "Còn nguyên.", 0, 3),
+                             _payload("2", 1, 2, "Mất nửa ", 1, 3)])
+    res = rb.rebuild_faiss_index_from_videos(allow_partial=True)
+    assert res["status"] == "partial"
+    assert captured["chunks"] == ["Còn nguyên."]
+    assert res["num_incomplete"] == 1 and res["num_missing_frames"] == 1
+
+
+def test_conflicting_duplicate_part_is_incomplete(env):
+    vdir, _ = env
+    _video_from_parts(vdir, [_payload("1", 1, 2, "A ", 0, 3),
+                             _payload("1", 1, 2, "B ", 1, 3),
+                             _payload("1", 2, 2, "C", 2, 3)])
+    with pytest.raises(rb.IncompleteRebuildError) as ei:
+        rb.rebuild_faiss_index_from_videos()
+    assert ei.value.report["incomplete"][0]["reason"] == "conflicting_duplicate"
+
+
+def test_legacy_header_is_kept_but_marked_unverified(env):
+    vdir, captured = env
+    legacy = cp._make_metadata_string("9", 1, 1, "doc.pdf", "2026-12-31", cp._compute_checksum("Cũ."))
+    _video_from_parts(vdir, [legacy + " Cũ."])
+    res = rb.rebuild_faiss_index_from_videos()
+    assert res["status"] == "ok" and res["num_unverified"] == 1 and res["num_complete"] == 0
+    assert captured["meta"][0]["rebuild_completeness"] == "unverified"

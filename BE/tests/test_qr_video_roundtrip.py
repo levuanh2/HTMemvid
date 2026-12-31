@@ -95,7 +95,6 @@ def test_rebuild_from_video_reconstructs_chunks(video_env, tmp_path, monkeypatch
     monkeypatch.setattr(rb, "append_to_index", _fake_append)
     res = rb.rebuild_faiss_index_from_videos()
     assert res["status"] == "ok" and res["num_chunks"] == 3
-    got = captured["chunks"]
-    assert got[0] == CASES["short_vi"].strip()
-    assert got[1] == CASES["with_brackets"].strip()
-    assert got[2].split() == CASES["split_vi"].split()
+    assert res["num_complete"] == 3 and res["num_incomplete"] == 0
+    # fmt=2: the split is lossless, so the rebuild restores every chunk exactly.
+    assert captured["chunks"] == chunks

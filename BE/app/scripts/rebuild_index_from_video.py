@@ -45,14 +45,72 @@ def _order_to_tuple(order_raw: Optional[str], fallback_rank: int) -> Tuple[int, 
         return (10**9, 0, fallback_rank)
 
 
+class IncompleteRebuildError(RuntimeError):
+    """Rebuild refused: some parents or frames are missing or inconsistent (QR-PD-004)."""
+
+    def __init__(self, report: Dict[str, Any]):
+        super().__init__(
+            f"incomplete video rebuild: {report.get('num_incomplete', 0)} incomplete parent(s), "
+            f"{report.get('num_missing_frames', 0)} missing frame(s)")
+        self.report = report
+
+
+def _int_or_none(v: Any) -> Optional[int]:
+    try:
+        return int(str(v).strip())
+    except Exception:
+        return None
+
+
+def _check_parent(parts: List[Tuple[Tuple[int, int, int], str, str, Dict[str, str]]]) -> Tuple[str, Optional[str]]:
+    """Return (completeness, reason) for one parent's decoded parts.
+
+    completeness: "complete" (fmt=2, declared total, orders exactly 1..total),
+    "unverified" (legacy header without a usable total; content kept but not claimed
+    complete), or "incomplete" (missing, duplicate or inconsistent parts)."""
+    metas = [m for _o, _t, _v, m in parts]
+    totals = {m.get("total") for m in metas}
+    fmts = {m.get("fmt") for m in metas}
+    if len(fmts) > 1:
+        return "incomplete", "mixed_format"
+    if fmts == {"2"}:
+        if len(totals) != 1:
+            return "incomplete", "inconsistent_total"
+        total = _int_or_none(next(iter(totals)))
+        if not total or total < 1:
+            return "incomplete", "bad_total"
+        seen: Dict[int, str] = {}
+        for (_o, text, _v, m) in parts:
+            order = _int_or_none(m.get("order"))
+            if order is None or not 1 <= order <= total:
+                return "incomplete", "bad_order"
+            if order in seen and seen[order] != text:
+                return "incomplete", "conflicting_duplicate"
+            seen[order] = text
+        if len(seen) != total:
+            return "incomplete", f"missing_parts:{total - len(seen)}"
+        return "complete", None
+    # Legacy (no fmt): totals like "3" or "3.2"; cannot prove exact restoration.
+    return "unverified", "legacy_header"
+
+
 def rebuild_faiss_index_from_videos(
-    progress_cb: Optional[Callable[[int, Optional[Dict[str, Any]]], None]] = None
+    progress_cb: Optional[Callable[[int, Optional[Dict[str, Any]]], None]] = None,
+    *,
+    allow_partial: bool = False,
 ) -> Dict[str, Any]:
     """
     Video-as-source-of-truth:
     - Decode all MP4 videos in VIDEO_DIR
     - Reconstruct original chunks by grouping QR frames by parent_id and sorting by order
     - Rebuild /app/index/index.faiss and index.json from reconstructed chunk texts
+
+    QR-PD-004: a parent with missing, duplicate or inconsistent parts, or a video whose
+    declared frame count is not fully decoded, is incomplete. By default an incomplete
+    rebuild raises IncompleteRebuildError and the old index is restored, so a partial
+    rebuild never replaces an intact index as if it were complete. allow_partial=True
+    rebuilds from complete (and legacy unverified) parents only and returns
+    status "partial" with the report.
     """
     from shared.paths import BE_ROOT
     data_dir = Path(os.environ.get("DATA_DIR", str(BE_ROOT)))
@@ -88,7 +146,8 @@ def rebuild_faiss_index_from_videos(
         shutil.copy2(index_json, backup_json)
 
     # Groups: parent_id -> list[(order_tuple, chunk_text, video_name)]
-    grouped: Dict[str, List[Tuple[Tuple[int, int, int], str, str]]] = defaultdict(list)
+    grouped: Dict[str, List[Tuple[Tuple[int, int, int], str, str, Dict[str, str]]]] = defaultdict(list)
+    missing_frames: Dict[str, int] = {}
     decoded_count = 0
     used_count = 0
     skipped_count = 0
@@ -102,7 +161,20 @@ def rebuild_faiss_index_from_videos(
                 decoded_list = decode_video_qr_payloads(str(v))
             except Exception as exc:
                 print(f"[REBUILD] decode failed video={v.name} err={exc}")
+                missing_frames[v.name] = max(missing_frames.get(v.name, 0), 1)
                 continue
+            if not decoded_list:
+                # Nothing readable in this video: its content is lost, not "absent".
+                missing_frames[v.name] = max(missing_frames.get(v.name, 0), 1)
+
+            declared = {_int_or_none(m.get("frames")) for _fi, m, _t in decoded_list if m and m.get("frames")}
+            declared.discard(None)
+            if declared:
+                n_frames = max(declared)
+                got_frames = {_int_or_none(m.get("frame")) for _fi, m, _t in decoded_list if m}
+                lost = n_frames - len({f for f in got_frames if f is not None and 0 <= f < n_frames})
+                if lost or len(declared) > 1:
+                    missing_frames[v.name] = max(lost, 1)
 
             for rank, (_frame_index, meta, chunk_text) in enumerate(decoded_list):
                 decoded_count += 1
@@ -128,7 +200,7 @@ def rebuild_faiss_index_from_videos(
                         continue
 
                 order_tuple = _order_to_tuple(order_raw, fallback_rank=rank)
-                grouped[parent_id].append((order_tuple, chunk_text, video_name))
+                grouped[(v.name, parent_id)].append((order_tuple, chunk_text, video_name, meta))
                 used_count += 1
             
             # Update coarse progress after each video
@@ -148,16 +220,29 @@ def rebuild_faiss_index_from_videos(
             except Exception:
                 return 10**18
 
-        for parent_id in sorted(grouped.keys(), key=_parent_sort_key):
-            parts = grouped[parent_id]
+        completeness: Dict[str, int] = {"complete": 0, "unverified": 0, "incomplete": 0}
+        incomplete: List[Dict[str, str]] = []
+        for key in sorted(grouped.keys(), key=lambda k: (k[0], _parent_sort_key(k[1]))):
+            vid_file, parent_id = key
+            parts = grouped[key]
             if not parts:
                 continue
             parts.sort(key=lambda x: x[0])
-            texts = [t.strip() for _, t, _ in parts if t and str(t).strip()]
-            if not texts:
+            state, reason = _check_parent(parts)
+            completeness[state] += 1
+            if state == "incomplete":
+                incomplete.append({"video": vid_file, "parent": str(parent_id), "reason": reason or ""})
                 continue
-            merged_text = "\n\n".join(texts).strip()
-            if not merged_text:
+            if state == "complete":
+                # fmt=2 parts are a lossless split: join exactly, dedupe identical repeats.
+                by_order: Dict[int, str] = {}
+                for _o, t, _v, m in parts:
+                    by_order.setdefault(int(m["order"]), t)
+                merged_text = "".join(by_order[i] for i in sorted(by_order))
+            else:
+                texts = [t.strip() for _, t, _, _ in parts if t and str(t).strip()]
+                merged_text = "\n\n".join(texts).strip()
+            if not merged_text.strip():
                 continue
 
             # Use first video_name found for filtering
@@ -170,7 +255,20 @@ def rebuild_faiss_index_from_videos(
                 "sub_order": 1,
                 "total_parts": 1,
                 "is_subchunk": False,
+                "rebuild_completeness": state,
             })
+
+        report = {
+            "num_complete": completeness["complete"],
+            "num_unverified": completeness["unverified"],
+            "num_incomplete": completeness["incomplete"],
+            "incomplete": incomplete,
+            "num_missing_frames": sum(missing_frames.values()),
+            "missing_frames": missing_frames,
+        }
+        partial = bool(incomplete or missing_frames)
+        if partial and not allow_partial:
+            raise IncompleteRebuildError(report)
 
         print(f"[REBUILD] reconstructed chunks={len(reconstructed)} decoded={decoded_count} used={used_count} skipped={skipped_count}")
         if not reconstructed:
@@ -195,9 +293,10 @@ def rebuild_faiss_index_from_videos(
         print("[REBUILD] completed successfully")
         _report(100, {"num_chunks": len(reconstructed)})
         return {
-            "status": "ok",
+            "status": "partial" if partial else "ok",
             "num_chunks": len(reconstructed),
             "num_videos": num_videos,
+            **report,
         }
     except Exception as exc:
         print(f"[REBUILD] failed err={exc} -> restoring backup")

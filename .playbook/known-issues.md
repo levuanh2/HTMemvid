@@ -1,5 +1,27 @@
 # Known Issues
 
+## (ĐÃ SỬA 2027-01-01) Video QR: dựng lại coi tài liệu thiếu phần là đủ; dòng dài bị mất lặng lẽ khi mã hoá
+
+- **Triệu chứng (Personal Dot, QR-PD-004/-005, tái hiện bằng test):** (004) video chỉ còn phần 1/3 và
+  3/3 của một chunk → `rebuild_faiss_index_from_videos` trả `status=ok`, ghép "phần một + phần ba"
+  như một chunk đủ, `skipped=0`. (005) `process_and_store_chunks(['Đoạn ngắn.', 'x'*4000])` trả video
+  chỉ có chunk đầu: `_split_long_chunk` chỉ cắt theo câu, phần còn quá dài bị bỏ khi tạo QR thất bại.
+- **Root cause:** (004) rebuild gom theo parent mà không dùng `total` đã khai, không có cách biết
+  frame/parent nào bị mất. (005) cắt theo câu rồi `" ".join` (mất khoảng trắng gốc), không có
+  đường cắt theo từ/byte, và frame QR lỗi bị lọc đi thay vì làm hỏng cả lần ingest.
+- **Fix:** header `fmt=2` thêm `frame`/`frames` (vị trí frame, tổng frame của video). `_split_for_qr`
+  cắt KHÔNG MẤT dữ liệu (câu → từ → byte UTF-8, `"".join(parts) == chunk`); độ dài header tính thật,
+  không ước lượng. Frame QR nào lỗi → ingest ném lỗi; kiểm phần ghép lại khớp từng byte với input.
+  Rebuild: `_check_parent` → complete / unverified (header cũ) / incomplete (thiếu, trùng khác nội
+  dung, total không khớp); thiếu frame theo `frames` cũng bị phát hiện (kể cả mất trọn parent hoặc
+  frame cuối, hoặc video không đọc được frame nào). Mặc định thiếu → `IncompleteRebuildError`, KHÔNG
+  ghi index mới; `allow_partial=True` chỉ dựng phần đủ và trả `status="partial"` kèm báo cáo.
+- **Regression:** `tests/test_qr_completeness.py` (11 test, frame QR thật + MP4 thật; trên code cũ
+  hỏng cả 11), `test_qr_video_roundtrip.py` giờ so khớp rebuild CHÍNH XÁC từng ký tự.
+- **Prevention:** mọi phép cắt nội dung trước khi mã hoá phải chứng minh ghép lại đúng input; mọi
+  đường "phục hồi" phải tự kiểm được tính đủ (khai báo tổng trong dữ liệu), thiếu thì báo, không
+  âm thầm trả ok.
+
 ## (ĐÃ SỬA 2026-07-17) Huỷ tóm tắt kẹt "Đang huỷ… (36%)" mãi — cancel job không còn executor + FE poller không biết "interrupted"
 
 - **Triệu chứng:** Đang tạo tóm tắt, bấm Huỷ → chip kẹt "Đang huỷ… (36%)" vĩnh viễn, %

@@ -1,5 +1,22 @@
 # Known Issues
 
+## (ĐÃ SỬA 2027-01-01) Xoá source có thể xoá file NGOÀI input_docs — tên file tải lên chứa `../`
+
+- **Triệu chứng (tái hiện bằng test):** tải lên file tên `../victim.txt` rồi xoá source →
+  `_delete_input_file` gọi `unlink()` trên `INPUT_DIR/../victim.txt`, tức file nằm ngoài
+  `input_docs/`. Khi `AUTH_PROTECT_APP_APIS` tắt (mặc định), ai gọi được API là làm được.
+- **Root cause:** registry lưu `filename` NGUYÊN VĂN tên client gửi (chỉ đường lưu vật lý
+  `_safe_save_path` được làm sạch). Lúc xoá, code ghép `Path(INPUT_DIR) / filename` và tin luôn
+  `input_path`/`video` đọc từ registry hay index.json, không kiểm path còn nằm trong thư mục gốc.
+- **Fix:** helper `_contained_path(path, root)` resolve thư mục cha (chặn `..` và thư mục symlink),
+  không resolve thành phần cuối (xoá symlink chỉ xoá link). Áp cho `_delete_input_file`,
+  dọn registry ở `/delete-source` và xoá video ở `/delete-source` (gốc `VIDEOS_DIR`).
+- **Regression:** `tests/test_delete_path_containment.py` (traversal, path tuyệt đối ngoài gốc,
+  symlink, file hợp lệ vẫn bị xoá, helper). Trên code cũ 3/5 test hỏng.
+- **Prevention:** mọi path lấy từ registry, index.json hay request trước khi `unlink`/`rmtree`
+  phải qua `_contained_path` với đúng thư mục gốc. Không tin `filename` hiển thị là tên an toàn.
+
+
 ## (ĐÃ SỬA 2026-07-17) Huỷ tóm tắt kẹt "Đang huỷ… (36%)" mãi — cancel job không còn executor + FE poller không biết "interrupted"
 
 - **Triệu chứng:** Đang tạo tóm tắt, bấm Huỷ → chip kẹt "Đang huỷ… (36%)" vĩnh viễn, %

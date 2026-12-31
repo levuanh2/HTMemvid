@@ -2950,8 +2950,8 @@ def delete_source():
         for stored in stored_names:
             for cand in {stored, os.path.join(VIDEOS_DIR, os.path.basename(stored or ''))}:
                 try:
-                    pf = Path(cand)
-                    if cand and pf.is_file():
+                    pf = _contained_path(cand, VIDEOS_DIR) if cand else None
+                    if pf is not None and (pf.is_symlink() or pf.is_file()):
                         pf.unlink()
                 except Exception as e:
                     print("Could not delete video file:", cand, e)
@@ -2962,11 +2962,11 @@ def delete_source():
             to_del = [sid for sid, info in reg.items()
                       if _normalize_video_stem(info.get('source_stem') or info.get('filename') or '') == target_stem]
             for sid in to_del:
-                ip = reg[sid].get('input_path')
+                ip = _contained_path(reg[sid].get('input_path') or '', INPUT_DIR)
                 if ip:
                     try:
-                        if Path(ip).is_file():
-                            Path(ip).unlink()
+                        if ip.is_symlink() or ip.is_file():
+                            ip.unlink()
                     except Exception:
                         pass
                 reg.pop(sid, None)
@@ -3301,6 +3301,27 @@ def memory_tree_status():
 # 🗑️ Delete Source Helper Functions
 # -------------------------
 
+def _contained_path(path, root) -> Optional[Path]:
+    """Return `path` only if it sits directly or deeper inside `root`, else None.
+
+    The parent is resolved (so `..` and symlinked directories cannot escape) but the
+    last component is not: unlinking a symlink inside `root` removes the link, never its
+    target. Delete endpoints use this for every path that comes from the registry or
+    index metadata, because the registry keeps the client-supplied filename verbatim.
+    """
+    try:
+        p = Path(path)
+        if p.name in ("", ".", ".."):
+            return None
+        root_r = Path(root).resolve()
+        parent = p.parent.resolve()
+        if parent == root_r or root_r in parent.parents:
+            return parent / p.name
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
 def _delete_input_file(source_id: str, source_info: Dict) -> bool:
     """
     Xóa file gốc trong input_docs/.
@@ -3319,9 +3340,13 @@ def _delete_input_file(source_id: str, source_info: Dict) -> bool:
         return True
 
     ok = True
-    for input_file_path in candidates:
+    for raw_path in candidates:
+        input_file_path = _contained_path(raw_path, INPUT_DIR)
+        if input_file_path is None:
+            print(f"⚠️ [Delete] Bỏ qua đường dẫn nằm ngoài input_docs: {raw_path}")
+            continue
         try:
-            if input_file_path.exists():
+            if input_file_path.is_symlink() or input_file_path.exists():
                 input_file_path.unlink()
                 print(f"🗑️ [Delete] Đã xóa input file: {input_file_path}")
         except Exception as e:

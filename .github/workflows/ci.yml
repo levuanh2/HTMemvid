@@ -7,6 +7,29 @@ on:
     branches: ["main"]
 
 jobs:
+  frontend-test:
+    name: Frontend Test and Build (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: FE
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: FE/package-lock.json
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run frontend regression tests
+        run: npm test
+      - name: Build frontend
+        run: npm run build
+
   backend-test:
     name: Backend Test (Python 3.11)
     runs-on: ubuntu-latest

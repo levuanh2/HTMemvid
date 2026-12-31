@@ -35,6 +35,10 @@ jobs:
             pip install -r requirements.txt
           fi
 
+      - name: Source identity regression
+        working-directory: BE
+        run: python -m pytest -q tests/test_source_id.py
+
       - name: Import app
         working-directory: BE
         run: python -c "from app.main import app; print('OK')"

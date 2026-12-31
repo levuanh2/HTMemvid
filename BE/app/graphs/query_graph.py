@@ -1127,7 +1127,6 @@ def build_query_graph(
                 hist = []
 
             q_effective = q
-            usage_context = _usage_context(state)
             usage_attempt_base = f"query-answer:{int(state.get('retry_count') or 0)}"
             if not USE_LC_QA_CHAIN and isinstance(hist, list) and hist:
                 lines: list[str] = []
@@ -1151,18 +1150,23 @@ def build_query_graph(
                     ctx = (state.get("context") or "").strip()
                     if not ctx and chunks:
                         ctx = "\n\n---\n\n".join(str(c) for c in chunks if c)
-                    return answer_with_document_context(
+                    # S6B-PD-001: HTMemvid's local QA/summary callbacks take no usage
+                    # arguments; pass them only to callbacks that declare them.
+                    return _call_with_usage(
+                        answer_with_document_context,
                         q,
                         ctx,
+                        state=state,
+                        attempt_id=f"{usage_attempt_base}:invoke",
                         history=hist if isinstance(hist, list) else None,
-                        usage_context=usage_context,
-                        usage_attempt_id=f"{usage_attempt_base}:invoke",
                         feature="answer",  # factual temp (≈0): bám context, giảm bịa
                     )
-                return summarize_results(
-                    q_effective, chunks, model=state.get("model"),
-                    usage_context=usage_context,
-                    usage_attempt_id=f"{usage_attempt_base}:invoke",
+                return _call_with_usage(
+                    summarize_results,
+                    q_effective, chunks,
+                    state=state,
+                    attempt_id=f"{usage_attempt_base}:invoke",
+                    model=state.get("model"),
                 )
 
             answer = ""
@@ -1179,12 +1183,13 @@ def build_query_graph(
 
                     def _stream_answer() -> str:
                         parts: list[str] = []
-                        for piece in answer_with_document_context_stream(
+                        for piece in _call_with_usage(
+                            answer_with_document_context_stream,
                             q,
                             ctx,
+                            state=state,
+                            attempt_id=f"{usage_attempt_base}:stream",
                             history=hist if isinstance(hist, list) else None,
-                            usage_context=usage_context,
-                            usage_attempt_id=f"{usage_attempt_base}:stream",
                             feature="answer",  # factual temp (≈0): bám context, giảm bịa
                         ):
                             parts.append(piece)

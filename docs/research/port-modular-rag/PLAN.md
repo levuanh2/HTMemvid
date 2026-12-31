@@ -1,0 +1,45 @@
+# Kế hoạch mang Modular RAG từ StudyMap sang HTMemvid
+
+Ngày: 2026-12-31. Nhánh: `claude/nckh-port-modular-rag`.
+
+- **Nguồn:** `levuanh2/memvid_baocaototnghiep`, nhánh `integ/modular-rag` @ `d8b3e0d2` (29/12/2026).
+- **Đích:** `levuanh2/HTMemvid` `main` @ `9c157f68` (18/7/2026). Mốc so sánh: tag `baseline/htmemvid-9c157f6`.
+- Hai repo không chung lịch sử git (StudyMap không có commit `9c157f68`), nên mang sang bằng cách chép file theo từng lát, mỗi lát kèm test của StudyMap.
+
+## Phạm vi
+
+Mang sang: tầng RAG (retrieval, rerank, NLI, evidence gate, query graph, cache) và bộ đánh giá
+(metrics nDCG/MRR, bootstrap, aggregate, judge, dataset, corpus v2), cùng các bản sửa của chúng.
+
+Chưa mang sang: quiz, study map, review, attempts, tài liệu và chia sẻ công khai trên Postgres,
+đo usage, hạ tầng phát hành M1 (Caddy, GHCR, restore). Đây là tính năng của ứng dụng StudyMap,
+không thuộc tầng RAG. Cần Anh xác nhận nếu muốn mang cả những phần này.
+
+## Chỗ đụng với lưu trữ video QR
+
+1. **`chunk_text_store`:** StudyMap đã bỏ tầng giải mã video (chỉ còn sqlite và text inline).
+   HTMemvid phải GIỮ tầng thứ ba `(video, frame_index)` + LRU, vì đề tài NCKH đo chính tầng này.
+2. **Phạm vi truy vấn:** `auth/query_scope`, `vectorstore/allowlist`, `persistence`, `rebuild` của
+   StudyMap đọc Postgres (`app.db`, `documents`). HTMemvid dùng JSON + sqlite, nên cần adapter:
+   chỉ tài liệu của chủ sở hữu, không có tài liệu công khai, fail-closed (giữ quyết định D3).
+3. **`llm_factory`:** gọi `usage.accounting` (đo quota). HTMemvid chưa có, dùng stub không làm gì.
+4. **`ingest_graph`:** StudyMap không ghi video. Giữ `chunk_processor` + `video_utils` của HTMemvid,
+   chỉ gộp phần late chunking, enrich, document loader mới.
+5. **`main.py`:** 3.631 dòng (HTMemvid) so với 7.541 dòng (StudyMap). Chỉ mang route và cờ cấu hình
+   liên quan `/query` và đánh giá, không chép cả file.
+6. **Nhãn corpus v2:** theo quyết định D4, nhãn được một người duyệt có AI hỗ trợ, không phải nhãn
+   người độc lập, và corpus v2 không phải blind test. Báo cáo NCKH phải ghi rõ điều này.
+
+## Các lát
+
+| Lát | Nội dung | Trạng thái |
+|---|---|---|
+| 1 | `evaluation/` phần lá: metrics, publication, status, aggregate, judge, quality_metrics, f1_at_k, benchmark_readiness, metrics_v2_reference, `scripts/tinh_lai_aggregate.py` + 5 file test | xong, 63 test qua |
+| 2 | `shared/` phần lá: log_privacy, device, text_norm, source_id, interfaces rag/retriever/errors, e2e_guard, migration_guard | chưa |
+| 3 | `domains/retrieval`: hybrid, rerank, nli, grading, citation, query_rewrite, scoped_faiss, adaptive_profile | chưa |
+| 4 | `domains/vectorstore` + `chunk_text_store` giữ tầng video; adapter phạm vi thay Postgres | chưa |
+| 5 | `graphs`: evidence_gate, evidence_parity, rag_adapters, hitl, local_trace, state, query_graph | chưa |
+| 6 | cấu hình + nối `main.py` cho `/query`; `llm_factory` + `llm_cache` | chưa |
+| 7 | `evaluation` dataset/runner + corpus v2; chạy đo baseline và bản đã mang sang | chưa |
+
+Mỗi lát: chạy test StudyMap tương ứng, và test cũ của HTMemvid không được vỡ.

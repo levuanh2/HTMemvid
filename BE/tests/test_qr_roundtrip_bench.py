@@ -43,3 +43,20 @@ def test_prod_format_never_recovers_exact_text_even_lossless(tmp_path):
         pytest.skip("OpenCV build này không có FFV1")
     assert r.metrics["decode_rate"] == 1.0
     assert r.metrics["exact_rate"] == 0.0, "lỗi thiếu ']' làm text khôi phục dính metadata"
+
+
+def test_unknown_decoder_is_invalid_config(tmp_path):
+    r = run_one(TEXT, BenchConfig(decoder="zbar"), str(tmp_path))
+    assert r.status == "invalid_config"
+
+
+def test_aruco_decoder_runs_on_lossless_video(tmp_path):
+    import cv2
+    if not hasattr(cv2, "QRCodeDetectorAruco"):
+        pytest.skip("OpenCV < 4.8")
+    r = run_one(TEXT, BenchConfig(codec="FFV1", ecc="M", chunk_bytes=400, payload_format="fixed",
+                                  decoder="aruco"), str(tmp_path))
+    if r.status == "codec_unavailable":
+        pytest.skip("OpenCV build này không có FFV1")
+    assert r.status == "ok", r.detail
+    assert r.metrics["silent_corrupt"] == 0

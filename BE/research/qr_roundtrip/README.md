@@ -5,7 +5,8 @@ dung lượng và khôi phục lại đúng được bao nhiêu văn bản?
 
 Biến thay đổi: codec video (`mp4v` như ingest hiện tại, `avc1`, `MJPG`, `FFV1` không
 mất dữ liệu), mức sửa lỗi QR (L/M/Q/H), cỡ khung (px), cỡ chunk (byte), định dạng
-payload (`prod` như ingest hiện tại, `fixed` có dấu `]` đóng metadata).
+payload (`prod` như ingest hiện tại, `fixed` có dấu `]` đóng metadata), bộ
+giải mã (`opencv` = `cv2.QRCodeDetector` như ingest hiện tại, `aruco` = `cv2.QRCodeDetectorAruco`).
 
 Chỉ số mỗi cấu hình:
 
@@ -30,7 +31,7 @@ python -m research.qr_roundtrip.cli --input duong/dan/tai_lieu.txt --out ket_qua
 python -m pytest -q tests/test_qr_roundtrip_payload.py tests/test_qr_roundtrip_bench.py
 ```
 
-Lưới mặc định: `mp4v,FFV1` × `L,M` × `512,768,1024` px × `800,1700` byte × `prod,fixed`.
+Lưới mặc định: `mp4v,FFV1` × `L,M` × `512,768,1024` px × `800,1700` byte × `prod,fixed` × `opencv,aruco`.
 
 ## Phát hiện khi đọc code (commit 9c157f6)
 

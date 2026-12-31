@@ -26,6 +26,8 @@ ECC = {"L": constants.ERROR_CORRECT_L, "M": constants.ERROR_CORRECT_M,
 # codec → đuôi container. mp4v là codec ingest hiện tại; FFV1 là đối chứng không mất dữ liệu.
 CODECS = {"mp4v": ".mp4", "avc1": ".mp4", "MJPG": ".avi", "FFV1": ".mkv"}
 
+DECODERS = ("opencv", "aruco")
+
 # Đệm cho metadata prefix (~110 byte với tên video ngắn) để chunk + prefix vừa QR.
 PREFIX_RESERVE = 160
 
@@ -39,12 +41,15 @@ class BenchConfig:
     fps: int = 1
     border: int = 4
     payload_format: str = "prod"   # prod = như ingest hiện tại; fixed = có "]" đóng metadata
+    decoder: str = "opencv"        # opencv = cv2.QRCodeDetector như ingest; aruco = QRCodeDetectorAruco
 
     def validate(self) -> None:
         if self.codec not in CODECS:
             raise ValueError(f"codec không hỗ trợ: {self.codec}")
         if self.payload_format not in PAYLOAD_FORMATS:
             raise ValueError(f"payload_format phải là một trong {PAYLOAD_FORMATS}")
+        if self.decoder not in DECODERS:
+            raise ValueError(f"decoder phải là một trong {DECODERS}")
         if self.ecc not in ECC:
             raise ValueError(f"ecc phải là một trong {list(ECC)}")
         cap = QR_V40_BYTE_CAPACITY[self.ecc] - PREFIX_RESERVE
@@ -103,9 +108,17 @@ def write_video(frames: list[np.ndarray], path: str, cfg: BenchConfig) -> bool:
     return os.path.exists(path) and os.path.getsize(path) > 0
 
 
-def read_and_decode(path: str) -> list[str | None]:
+def make_detector(name: str):
+    if name == "aruco":
+        if not hasattr(cv2, "QRCodeDetectorAruco"):
+            raise RuntimeError("OpenCV build này không có QRCodeDetectorAruco (cần >= 4.8)")
+        return cv2.QRCodeDetectorAruco()
+    return cv2.QRCodeDetector()
+
+
+def read_and_decode(path: str, decoder: str = "opencv") -> list[str | None]:
     cap = cv2.VideoCapture(path)
-    det = cv2.QRCodeDetector()
+    det = make_detector(decoder)
     out: list[str | None] = []
     while True:
         ok, frame = cap.read()
@@ -129,7 +142,7 @@ def run_one(text: str, cfg: BenchConfig, workdir: str) -> BenchResult:
     res.text_bytes = sum(len(c.encode("utf-8")) for c in chunks)
     res.gzip_bytes = gzip_bytes("\n".join(chunks))
     name = (f"bench_{cfg.payload_format}_{cfg.codec}_{cfg.ecc}_{cfg.frame_size}_"
-            f"{cfg.chunk_bytes}{CODECS[cfg.codec]}")
+            f"{cfg.chunk_bytes}_{cfg.decoder}{CODECS[cfg.codec]}")
     path = os.path.join(workdir, name)
 
     t0 = time.perf_counter()
@@ -148,7 +161,7 @@ def run_one(text: str, cfg: BenchConfig, workdir: str) -> BenchResult:
     res.px_per_module = cfg.frame_size / modules
 
     t0 = time.perf_counter()
-    decoded = read_and_decode(path)
+    decoded = read_and_decode(path, cfg.decoder)
     res.decode_sec = time.perf_counter() - t0
 
     results: list[FrameResult] = []
@@ -168,9 +181,11 @@ def run_one(text: str, cfg: BenchConfig, workdir: str) -> BenchResult:
     return res
 
 
-def grid(codecs, eccs, frame_sizes, chunk_sizes, formats=("prod",)) -> list[BenchConfig]:
-    return [BenchConfig(codec=c, ecc=e, frame_size=s, chunk_bytes=b, payload_format=f)
-            for f, c, e, s, b in itertools.product(formats, codecs, eccs, frame_sizes, chunk_sizes)]
+def grid(codecs, eccs, frame_sizes, chunk_sizes, formats=("prod",),
+         decoders=("opencv",)) -> list[BenchConfig]:
+    return [BenchConfig(codec=c, ecc=e, frame_size=s, chunk_bytes=b, payload_format=f, decoder=d)
+            for f, d, c, e, s, b in itertools.product(formats, decoders, codecs, eccs,
+                                                      frame_sizes, chunk_sizes)]
 
 
 def run_grid(text: str, configs: list[BenchConfig], keep_dir: str | None = None) -> list[BenchResult]:

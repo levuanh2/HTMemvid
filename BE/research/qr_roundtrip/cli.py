@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--frame-sizes", default="512,768,1024")
     ap.add_argument("--chunk-bytes", default="800,1700")
     ap.add_argument("--formats", default="prod,fixed", help="prod = như ingest hiện tại")
+    ap.add_argument("--decoders", default="opencv,aruco", help="opencv = như ingest hiện tại")
     ap.add_argument("--out", default="qr_roundtrip_results.csv")
     ap.add_argument("--keep-videos", default=None, help="thư mục giữ lại video đã ghi")
     a = ap.parse_args(argv)
@@ -34,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     configs = grid(_csv_list(a.codecs), _csv_list(a.ecc),
                    [int(x) for x in _csv_list(a.frame_sizes)],
                    [int(x) for x in _csv_list(a.chunk_bytes)],
-                   formats=_csv_list(a.formats))
+                   formats=_csv_list(a.formats), decoders=_csv_list(a.decoders))
     results = run_grid(text, configs, keep_dir=a.keep_videos)
     rows = [r.row() for r in results]
     keys: list[str] = []

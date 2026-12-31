@@ -2950,25 +2950,21 @@ def delete_source():
         for stored in stored_names:
             for cand in {stored, os.path.join(VIDEOS_DIR, os.path.basename(stored or ''))}:
                 try:
-                    pf = Path(cand)
-                    if cand and pf.is_file():
+                    pf = _contained_path(cand, VIDEOS_DIR) if cand else None
+                    if pf is not None and (pf.is_symlink() or pf.is_file()):
                         pf.unlink()
                 except Exception as e:
                     print("Could not delete video file:", cand, e)
 
         # Dọn registry: bỏ entry cùng canonical stem (+ xóa file input gốc).
+        input_outcomes: Dict[str, str] = {}
         try:
             reg = _load_source_registry()
             to_del = [sid for sid, info in reg.items()
                       if _normalize_video_stem(info.get('source_stem') or info.get('filename') or '') == target_stem]
             for sid in to_del:
-                ip = reg[sid].get('input_path')
-                if ip:
-                    try:
-                        if Path(ip).is_file():
-                            Path(ip).unlink()
-                    except Exception:
-                        pass
+                input_outcomes[sid] = _delete_input_file_outcome(sid, reg[sid], reg)
+            for sid in to_del:
                 reg.pop(sid, None)
             if to_del:
                 _save_source_registry(reg)
@@ -2985,7 +2981,9 @@ def delete_source():
         except Exception as e:
             print("summary store cleanup failed:", e)
 
-        return jsonify({'message': 'Deleted', 'removed': removed_total})
+        # Kết quả xoá file gốc theo từng source: skipped/failed được báo ra, không nuốt.
+        return jsonify({'message': 'Deleted', 'removed': removed_total,
+                        'input_file_outcomes': input_outcomes})
 
     except Exception as e:
         import traceback; traceback.print_exc()
@@ -3301,33 +3299,101 @@ def memory_tree_status():
 # 🗑️ Delete Source Helper Functions
 # -------------------------
 
-def _delete_input_file(source_id: str, source_info: Dict) -> bool:
-    """
-    Xóa file gốc trong input_docs/.
-    Returns True nếu xóa thành công hoặc file không tồn tại.
-    """
-    # Ưu tiên input_path (đường lưu vật lý THẬT, đã sanitize/chống trùng); fallback
-    # INPUT_DIR/filename cho entry cũ. Tránh sót file gốc khi tên bị sanitize/đổi.
-    candidates = []
-    ip = source_info.get("input_path")
-    if ip:
-        candidates.append(Path(ip))
-    filename = source_info.get("filename")
-    if filename:
-        candidates.append(Path(INPUT_DIR) / filename)
-    if not candidates:
-        return True
+def _contained_path(path, root) -> Optional[Path]:
+    """Return `path` only if it sits directly or deeper inside `root`, else None.
 
-    ok = True
-    for input_file_path in candidates:
+    The parent is resolved (so `..` and symlinked directories cannot escape) but the
+    last component is not: unlinking a symlink inside `root` removes the link, never its
+    target. Delete endpoints use this for every path that comes from the registry or
+    index metadata, because the registry keeps the client-supplied filename verbatim.
+    """
+    try:
+        p = Path(path)
+        if p.name in ("", ".", ".."):
+            return None
+        root_r = Path(root).resolve()
+        parent = p.parent.resolve()
+        if parent == root_r or root_r in parent.parents:
+            return parent / p.name
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _input_file_target(source_id: str, source_info: Dict,
+                       registry: Optional[Dict[str, Dict]] = None) -> Tuple[Optional[Path], str]:
+    """Pick the one physical input file that belongs to `source_id`.
+
+    Returns (path, reason). path is None when nothing may be deleted, with reason
+    "no_path", "outside_root" or "ambiguous_legacy".
+
+    The registry's input_path is the authoritative binding (written at upload, after
+    sanitizing and de-duplication), so when it is present it is the only candidate.
+    The filename-derived path is a legacy fallback for entries written before
+    input_path existed. It is used only when no other registry entry owns that same
+    physical file, because a display name can equal another source's sanitized
+    save name (upload "a:b.pdf" is saved as "a_b.pdf"; a later "a_b.pdf" is saved as
+    "a_b_2.pdf" but keeps the display name "a_b.pdf").
+    """
+    ip = (source_info or {}).get("input_path")
+    if ip:
+        target = _contained_path(ip, INPUT_DIR)
+        return (target, "registered") if target is not None else (None, "outside_root")
+
+    filename = (source_info or {}).get("filename")
+    if not filename:
+        return None, "no_path"
+    target = _contained_path(Path(INPUT_DIR) / filename, INPUT_DIR)
+    if target is None:
+        return None, "outside_root"
+    if registry is None:
         try:
-            if input_file_path.exists():
-                input_file_path.unlink()
-                print(f"🗑️ [Delete] Đã xóa input file: {input_file_path}")
-        except Exception as e:
-            print(f"⚠️ [Delete] Không thể xóa input file {input_file_path}: {e}")
-            ok = False
-    return ok
+            registry = _load_source_registry()
+        except Exception:
+            return None, "ambiguous_legacy"
+    for other_id, other in (registry or {}).items():
+        if other_id == source_id or not isinstance(other, dict):
+            continue
+        other_ip = other.get("input_path")
+        other_target = _contained_path(other_ip, INPUT_DIR) if other_ip else None
+        if other_target is None and not other_ip and other.get("filename"):
+            other_target = _contained_path(Path(INPUT_DIR) / other["filename"], INPUT_DIR)
+        if other_target is not None and other_target == target:
+            return None, "ambiguous_legacy"
+    return target, "legacy_filename"
+
+
+def _delete_input_file_outcome(source_id: str, source_info: Dict,
+                               registry: Optional[Dict[str, Dict]] = None) -> str:
+    """Delete this source's input file. Returns "deleted", "missing", "skipped" or "failed".
+
+    Assumes deletes are serialized by the caller's request handling; a concurrent
+    upload can only add files under new de-duplicated names, never reuse this one.
+    """
+    target, reason = _input_file_target(source_id, source_info, registry)
+    if target is None:
+        if reason != "no_path":
+            print(f"⚠️ [Delete] Bỏ qua file gốc của {source_id}: {reason}")
+            return "skipped"
+        return "missing"
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+            print(f"🗑️ [Delete] Đã xóa input file: {target}")
+            return "deleted"
+        if target.exists():
+            print(f"⚠️ [Delete] Bỏ qua {target}: không phải file thường")
+            return "skipped"
+        return "missing"
+    except Exception as e:
+        print(f"⚠️ [Delete] Không thể xóa input file {target}: {e}")
+        return "failed"
+
+
+def _delete_input_file(source_id: str, source_info: Dict,
+                       registry: Optional[Dict[str, Dict]] = None) -> bool:
+    """Xóa file gốc trong input_docs/. True khi đã xóa hoặc file không tồn tại."""
+    return _delete_input_file_outcome(source_id, source_info, registry) in ("deleted", "missing")
 
 
 def _delete_videos(source_id: str, source_stem: str) -> int:
@@ -3524,7 +3590,8 @@ def delete_source_v2(source_id: str):
                 print(f"💾 [Delete] Đã backup: {file_path.name}")
         
         # 2️⃣ DELETE FILE SYSTEM
-        input_file_deleted = _delete_input_file(source_id, source_info or {})
+        input_file_outcome = _delete_input_file_outcome(source_id, source_info or {})
+        input_file_deleted = input_file_outcome in ("deleted", "missing")
         videos_deleted = _delete_videos(source_id, source_stem)
         
         # 3️⃣ DELETE INDEX (CHUNK LEVEL)
@@ -3557,6 +3624,7 @@ def delete_source_v2(source_id: str):
             "source_id": source_id,
             "deleted_items": {
                 "input_file": input_file_deleted,
+                "input_file_outcome": input_file_outcome,
                 "videos": videos_deleted,
                 "chunks_removed": chunks_removed,
                 "memory_nodes_removed": memory_nodes_removed,

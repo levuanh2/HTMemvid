@@ -17,6 +17,8 @@ def test_late_embeddings_flow_to_append(tmp_path, monkeypatch):
 
     # Fake encoder: vector của span i = [i,i,i,i] → dễ kiểm tra mapping.
     class FakeEnc:
+        model_name = 'fixture-late-model'
+
         def warmup(self):
             pass
 
@@ -45,9 +47,10 @@ def test_late_embeddings_flow_to_append(tmp_path, monkeypatch):
                 })
         return ("fake_video.mp4", entries)
 
-    def fake_append(chunks, video_name, custom_metadata=None, batch_size=32, embeddings=None):
+    def fake_append(chunks, video_name, custom_metadata=None, batch_size=32, embeddings=None, *, vector_identity=None):
         captured["chunks"] = chunks
         captured["embeddings"] = embeddings
+        captured["identity"] = vector_identity
         captured["custom_metadata"] = custom_metadata
 
     from app.graphs.ingest_graph import build_ingest_graph
@@ -77,6 +80,8 @@ def test_late_embeddings_flow_to_append(tmp_path, monkeypatch):
     assert out.get("error") is None, out.get("error")
     embs = captured.get("embeddings")
     assert embs is not None, "embed_index phải truyền embeddings precomputed (late chunking)"
+    assert captured["identity"] == {"embedding_provider": "local",
+        "embedding_model_name": "fixture-late-model", "embedding_strategy": "mean_late"}
     cm = captured["custom_metadata"]
     assert embs.shape == (len(cm), 4)
     # mỗi entry lấy đúng vector theo chunk_index (sub-chunk chia sẻ vector chunk cha)

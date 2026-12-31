@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Dict, List, Optional, Protocol, Tuple, runtime_checkable
 
+from app.log_privacy import exception_kind
 from shared.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class MDebertaNli:
 
     def __init__(self, model_name: str) -> None:
         self.model_name = model_name
+        self.device = "cpu"   # đặt lại theo shared.device lúc nạp model
         self._tok = None
         self._model = None
         self._id2label: Dict[int, str] = {}
@@ -65,8 +67,15 @@ class MDebertaNli:
                 if self._model is None:
                     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
+                    from shared.device import torch_device
+
                     tok = AutoTokenizer.from_pretrained(self.model_name)
                     model = AutoModelForSequenceClassification.from_pretrained(self.model_name)
+                    # `transformers` KHÔNG tự chuyển model sang GPU — không có dòng
+                    # `.to()` này thì đặt TORCH_DEVICE=cuda cũng vô nghĩa, model vẫn
+                    # nằm trên CPU và mỗi truy vấn vẫn mất 298 giây.
+                    self.device = torch_device()
+                    model.to(self.device)
                     model.eval()
                     raw = getattr(model.config, "id2label", None) or {}
                     # Chuẩn hoá: index -> nhãn lowercase ('ENTAILMENT' → 'entailment').
@@ -87,6 +96,9 @@ class MDebertaNli:
             premises, hypotheses,
             return_tensors="pt", truncation=True, padding=True, max_length=512,
         )
+        # Tensor đầu vào phải nằm CÙNG thiết bị với model, nếu không torch ném
+        # "Expected all tensors to be on the same device".
+        inputs = {k: v.to(self.device) for k, v in inputs.items()}
         with torch.no_grad():
             logits = model(**inputs).logits
         probs = torch.softmax(logits, dim=-1).tolist()
@@ -127,7 +139,7 @@ def get_nli() -> NliEngine:
     try:
         _nli_cache = MDebertaNli(s.nli_model)
     except Exception as exc:  # pragma: no cover - phòng thủ
-        logger.warning("get_nli: build thất bại (%s) → null.", exc)
+        logger.warning("get_nli: build thất bại (%s) → null.", exception_kind(exc))
         _nli_cache = _NULL
     _nli_key = key
     return _nli_cache
@@ -140,7 +152,7 @@ def classify(premise: str, hypothesis: str) -> Dict[str, float]:
         if out:
             return out[0]
     except Exception as exc:
-        logger.warning("classify: predict thất bại (%s) → neutral.", exc)
+        logger.warning("classify: predict thất bại (%s) → neutral.", exception_kind(exc))
     return {"entailment": 0.0, "neutral": 1.0, "contradiction": 0.0}
 
 
@@ -189,7 +201,7 @@ def detect_conflicts(
                 conflicts.append({"i": i, "j": j, "score": best})
         return conflicts
     except Exception as exc:
-        logger.warning("detect_conflicts: thất bại (%s) → không xung đột.", exc)
+        logger.warning("detect_conflicts: thất bại (%s) → không xung đột.", exception_kind(exc))
         return []
 
 
@@ -244,7 +256,7 @@ def warmup(timeout_sec: float = 120.0) -> None:
             try:
                 _load()
             except Exception as exc:
-                logger.warning("nli.warmup: bỏ qua (%s).", exc)
+                logger.warning("nli.warmup: bỏ qua (%s).", exception_kind(exc))
             return
 
         # KHÔNG dùng `with ThreadPoolExecutor` (shutdown(wait=True) sẽ chặn tới khi load
@@ -256,7 +268,7 @@ def warmup(timeout_sec: float = 120.0) -> None:
         except FuturesTimeout:
             logger.warning("nli.warmup: nạp model quá %ss → nạp tiếp ở nền, node tự xử lý.", timeout_sec)
         except Exception as exc:
-            logger.warning("nli.warmup: bỏ qua (%s).", exc)
+            logger.warning("nli.warmup: bỏ qua (%s).", exception_kind(exc))
         finally:
             ex.shutdown(wait=False)
 

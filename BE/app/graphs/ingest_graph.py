@@ -156,6 +156,7 @@ def build_ingest_graph(
             # mỗi vector "thấm" ngữ cảnh toàn cục. Chỉ nhánh markdown (có doc_text+spans).
             # CI/lỗi/encoder không sẵn → bỏ qua (late_embeddings=None) → EmbedAndIndex tự encode.
             late_embeddings = None
+            late_embedding_identity = None
             if chunks and spans and len(spans) == len(chunks) and os.getenv("SKIP_MODEL_LOAD") != "1":
                 try:
                     from app.domains.ingest.late_chunk import get_late_chunk_encoder
@@ -168,10 +169,13 @@ def build_ingest_graph(
                         if s0 < 0 or e0 <= s0:
                             arr[i] = enc.embed_query(chunks[i])[0]
                     late_embeddings = [row.tolist() for row in arr]
+                    late_embedding_identity = {"embedding_provider": "local",
+                        "embedding_model_name": enc.model_name, "embedding_strategy": "mean_late"}
                     log_node_event(state["job_id"], "Chunk", "late_chunk_ok", t.ms(), {"vecs": len(late_embeddings)})
                 except Exception as le:
                     log_node_event(state["job_id"], "Chunk", "late_chunk_skip", t.ms(), {"reason": str(le)})
                     late_embeddings = None
+                    late_embedding_identity = None
 
             log_node_event(state["job_id"], "Chunk", "ok", t.ms(), {"chunks": len(chunks), "md": bool(markdown)})
             return {
@@ -180,6 +184,7 @@ def build_ingest_graph(
                 "chunk_headings": chunk_headings,
                 "doc_meta": doc_meta,
                 "late_embeddings": late_embeddings,
+                "late_embedding_identity": late_embedding_identity,
                 "progress": 30,
                 "current_node": "Chunk",
                 "error": None,
@@ -283,6 +288,7 @@ def build_ingest_graph(
                     custom_metadata=all_metadata,
                     batch_size=32,
                     embeddings=embeddings,
+                    vector_identity=state.get("late_embedding_identity"),
                 )
             else:
                 # CI/không có late vector → đường cũ y hệt (fake/inject signature cũ vẫn chạy).

@@ -25,6 +25,7 @@ class IngestState(TypedDict):
     doc_meta: NotRequired[dict[str, Any]]
     # Late chunking: vector mean-pool theo span (aligned 1:1 với `chunks`); vắng nếu tắt/CI.
     late_embeddings: NotRequired[list]
+    late_embedding_identity: NotRequired[dict[str, str] | None]
     # Pipeline sau Chunk — PHẢI khai báo: LangGraph merge state chỉ giữ field có trong TypedDict.
     video_name: NotRequired[str]
     video_path: NotRequired[str]

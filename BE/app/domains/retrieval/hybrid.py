@@ -4,17 +4,43 @@ import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Iterable
 
 import faiss
 from rank_bm25 import BM25Okapi
 
-from app.clients.llm_factory import DEFAULT_MODEL_NAME, encode_query_cached, get_embedding_model
+from app.clients.llm_factory import (
+    DEFAULT_MODEL_NAME,
+    encode_query_cached,
+    get_embedding_model,
+)
+from app.domains.retrieval import scoped_faiss
 from app.domains.vectorstore.store import _use_lc_vector_store
+from app.log_privacy import exception_kind
 from shared.source_id import canonical_source_stem
 logger = logging.getLogger(__name__)
+
+
+def _note_trace_embedding() -> None:
+    """PR-R3-10 local trace counter; a no-op unless a traced query job is running."""
+    try:
+        from app.graphs.local_trace import note_provider_call
+        note_provider_call("embedding")
+    except Exception:
+        pass
+
+
+def _with_index_lock(method):
+    """Keep a retrieval on one complete index snapshot while another thread reloads it."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._index_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 @dataclass(frozen=True)
@@ -76,7 +102,8 @@ def _rrf_merge(
     *,
     k: int = 60,
     top_k: int = 6,
-) -> list[int]:
+) -> list[tuple[int, float]]:
+    """Trả (chunk_id, điểm RRF) — điểm để API search xếp hạng, không phải similarity."""
     scores: dict[int, float] = {}
     for rank, cid in enumerate(a_ids, start=1):
         scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
@@ -84,7 +111,7 @@ def _rrf_merge(
         scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
 
     merged = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-    return [cid for cid, _ in merged[:top_k]]
+    return merged[:top_k]
 
 
 class HybridRetriever:
@@ -96,6 +123,7 @@ class HybridRetriever:
     def __init__(self, *, index_path: Path, meta_path: Path):
         self.index_path = Path(index_path)
         self.meta_path = Path(meta_path)
+        self._index_lock = threading.RLock()  # retrieve_scored may call retrieve_faiss_only
 
         self._meta_mtime: float | None = None
         self._chunks: list[RetrievedChunk] = []
@@ -109,16 +137,39 @@ class HybridRetriever:
         self._faiss_idx = None
         self._faiss_key: tuple | None = None
 
-    def _load_faiss_index(self):
+    def _load_faiss_index(self, expected_dim: int | None = None):
         """Đọc index.faiss có cache theo (mtime_ns, size). File đổi → reload;
-        đọc lỗi → raise như cũ (caller đã bọc try/except + log)."""
+        đọc lỗi → raise như cũ (caller đã bọc try/except + log).
+
+        `expected_dim` = số chiều của vector truy vấn. Lệch với `index.d` thì ném NGAY
+        kèm câu giải thích, thay vì để faiss ném `AssertionError` RỖNG (đo thật: search
+        vector 1024 chiều vào index 384 chiều ra `AssertionError` không có message).
+        Cả hai caller đều log `"legacy FAISS search failed: %s"`, nên message rỗng biến
+        thành một dòng log cụt và truy hồi âm thầm tụt về BM25-only — hỏng mà không kêu.
+
+        Kiểm ở ĐÂY chứ không ở caller: cả hai đường search đi qua hàm này, và kết quả có
+        cache theo (mtime, size) nên guard chạy một lần mỗi khi index đổi, không phải
+        mỗi query.
+
+        Đường GHI đã có guard riêng (`store._load_index` xoá index khi lệch dim). Cửa sổ
+        hở là: đổi EMBEDDING_MODEL_NAME rồi truy vấn TRƯỚC khi ingest lại lần nào.
+        """
         st = self.index_path.stat()
         key = (st.st_mtime_ns, st.st_size)
         if self._faiss_idx is not None and self._faiss_key == key:
-            return self._faiss_idx
-        idx = faiss.read_index(str(self.index_path))
-        self._faiss_idx = idx
-        self._faiss_key = key
+            idx = self._faiss_idx
+        else:
+            idx = faiss.read_index(str(self.index_path))
+            self._faiss_idx = idx
+            self._faiss_key = key
+        if expected_dim is not None and idx.d != expected_dim:
+            from app.domains.vectorstore.store import MODEL_NAME
+            raise ValueError(
+                f"FAISS index {self.index_path.name} có {idx.d} chiều nhưng model hiện tại "
+                f"({MODEL_NAME}) sinh vector {expected_dim} chiều. Index được build bằng "
+                f"model khác — chạy lại ingest, hoặc "
+                f"app.domains.vectorstore.store.rebuild_chunk_index()."
+            )
         return idx
 
     def _ensure_loaded(self) -> None:
@@ -148,8 +199,6 @@ class HybridRetriever:
             text = (texts.get(cid) or v.get("text") or "").strip()
             if not text:
                 continue
-            # Ưu tiên canonical source_stem ghi sẵn (chunk mới); fallback suy từ
-            # video_path (chunk cũ) — cả hai qua cùng canonicalizer nên khớp selected.
             video_stem = _norm_stem(v.get("source_stem") or v.get("video") or "")
             chunks.append(RetrievedChunk(
                 chunk_id=cid,
@@ -178,6 +227,65 @@ class HybridRetriever:
             if _chunk_visible_for_sources(c.video_stem, norms, bases)
         ]
 
+    def _scoped_legacy_hits(self, idx, qv, k: int, selected_sources) -> list[tuple[float, int]]:
+        """Legacy IndexIDMap search restricted to the selected sources (RET-01).
+        Returns ``(distance, chunk_id)`` for chunks still visible in ``_by_id``."""
+        norms, bases = _selected_stem_aliases(selected_sources)
+        allowed = {
+            c.chunk_id for c in self._chunks
+            if _chunk_visible_for_sources(c.video_stem, norms, bases)
+        }
+        if not allowed:
+            return []
+        hits = scoped_faiss.scoped_search(idx, qv, k, allowed, fetch_k=max(10, k * 2))
+        out: list[tuple[float, int]] = []
+        for dist, cid in hits:
+            found = self._by_id.get(cid)
+            if found and _chunk_visible_for_sources(found.video_stem, norms, bases):
+                out.append((dist, cid))
+        return out
+
+    @staticmethod
+    def _scoped_lc_pairs(vs, query: str, k: int, norms: set[str], bases: set[str]):
+        """LangChain store search restricted to the selected sources (RET-01).
+
+        Returns ``(Document, distance)`` like ``similarity_search_with_score`` but only
+        for documents whose ``source_stem`` is in scope, or ``None`` when the store does
+        not expose what the scoped search needs (then the caller keeps the old path).
+        """
+        index = getattr(vs, "index", None)
+        if index is None or not hasattr(vs, "index_to_docstore_id") or not hasattr(vs, "_embed_query"):
+            return None
+
+        def visible(stem: str) -> bool:
+            return _chunk_visible_for_sources(_norm_stem(stem), norms, bases)
+
+        allowed = scoped_faiss.lc_allowed_positions(vs, visible)
+        if not allowed:
+            return []
+        import numpy as np
+        qv = np.array([vs._embed_query(query)], dtype="float32")
+        if getattr(vs, "_normalize_L2", False):
+            faiss.normalize_L2(qv)
+        hits = scoped_faiss.scoped_search(index, qv, k, allowed.keys(), fetch_k=max(30, k * 5))
+        mapping = vs.index_to_docstore_id
+        pairs = []
+        for dist, pos in hits:
+            doc = allowed.get(pos)
+            # Same snapshot check: the position must still point at the document we
+            # filtered, and that document must still be in scope.
+            if doc is None or mapping.get(pos) is None:
+                continue
+            try:
+                now = vs.docstore.search(mapping[pos])
+            except Exception:
+                continue
+            meta = getattr(now, "metadata", None) or {}
+            if meta.get("chunk_id") != doc.metadata.get("chunk_id") or not visible(meta.get("source_stem") or ""):
+                continue
+            pairs.append((now, dist))
+        return pairs
+
     def retrieve(
         self,
         query: str,
@@ -187,6 +295,26 @@ class HybridRetriever:
         category: str | None = None,
         language: str | None = None,
     ) -> list[RetrievedChunk]:
+        return [
+            c for c, _ in self.retrieve_scored(
+                query, selected_sources=selected_sources, top_k=top_k,
+                category=category, language=language,
+            )
+        ]
+
+    @_with_index_lock
+    def retrieve_scored(
+        self,
+        query: str,
+        *,
+        selected_sources: list[str] | None = None,
+        top_k: int = 6,
+        category: str | None = None,
+        language: str | None = None,
+    ) -> list[tuple[RetrievedChunk, float]]:
+        """Như `retrieve` nhưng giữ điểm RRF — API tìm kiếm ngữ nghĩa cần `score`
+        (FR-05), còn chat chỉ cần thứ tự nên dùng `retrieve`."""
+        # HTMemvid has no remote embedding adapter. Preserve the local baseline flag.
         if os.getenv("SKIP_MODEL_LOAD") == "1":
             return []
 
@@ -216,7 +344,7 @@ class HybridRetriever:
                     ch = self.retrieve_faiss_only(query, selected_sources=selected_sources, top_k=10)
                     faiss_ids = [c.chunk_id for c in ch]
             except Exception as exc:
-                logger.warning("HybridRetriever.retrieve: LC vector / retrieve_faiss_only failed: %s", exc)
+                logger.warning("HybridRetriever.retrieve: LC vector / retrieve_faiss_only failed: %s", exception_kind(exc))
                 faiss_ids = []
         if not faiss_ids and self.index_path.exists():
             model_name = os.environ.get("EMBEDDING_MODEL_NAME", DEFAULT_MODEL_NAME)
@@ -224,38 +352,33 @@ class HybridRetriever:
             if qv is None:
                 model = get_embedding_model(model_name)
                 if model is not None:
+                    _note_trace_embedding()
                     qv = model.encode([query], convert_to_numpy=True).astype("float32")
             if qv is not None:
                 try:
-                    idx = self._load_faiss_index()
-                    _, I = idx.search(qv, 10)
-                    # PR#7: aliases tính MỘT lần ngoài vòng hit; lookup qua _by_id
-                    # thay next()-scan O(n) mỗi hit. Kết quả y hệt.
-                    norms, bases = _selected_stem_aliases(selected_sources) if selected_sources else (set(), set())
-                    for iid in I[0].tolist():
-                        if iid == -1:
-                            continue
-                        cid = int(iid)
-                        if selected_sources:
-                            found = self._by_id.get(cid)
-                            if found and _chunk_visible_for_sources(found.video_stem, norms, bases):
-                                faiss_ids.append(cid)
-                        else:
-                            faiss_ids.append(cid)
+                    idx = self._load_faiss_index(expected_dim=int(qv.shape[1]))
+                    if selected_sources:
+                        # RET-01: search inside the scope, not a global top-10 then filter.
+                        faiss_ids = [cid for _, cid in self._scoped_legacy_hits(idx, qv, 10, selected_sources)]
+                    else:
+                        _, I = idx.search(qv, 10)
+                        faiss_ids = [int(iid) for iid in I[0].tolist() if iid != -1]
                 except Exception as exc:
-                    logger.warning("HybridRetriever.retrieve: legacy FAISS search failed: %s", exc)
+                    logger.warning("HybridRetriever.retrieve: legacy FAISS search failed: %s", exception_kind(exc))
 
-        merged_ids = _rrf_merge(faiss_ids, bm25_ids, top_k=top_k)
+        merged = _rrf_merge(faiss_ids, bm25_ids, top_k=top_k)
 
-        out = [self._by_id[cid] for cid in merged_ids if cid in self._by_id]
+        out = [(self._by_id[cid], score) for cid, score in merged if cid in self._by_id]
         if category or language:
-            out = [c for c in out if _meta_match(c, category, language)]
+            out = [(c, s) for c, s in out if _meta_match(c, category, language)]
         return out[:top_k]
 
+    @_with_index_lock
     def retrieve_bm25_only(
         self, query: str, *, selected_sources: list[str] | None = None, top_k: int = 6
     ) -> list[RetrievedChunk]:
         """Chỉ xếp hạng BM25 (để ghép EnsembleRetriever)."""
+        # Preserve HTMemvid baseline model-disabled behaviour.
         if os.getenv("SKIP_MODEL_LOAD") == "1":
             return []
 
@@ -284,10 +407,12 @@ class HybridRetriever:
             )
         return out[:top_k]
 
+    @_with_index_lock
     def retrieve_faiss_only(
         self, query: str, *, selected_sources: list[str] | None = None, top_k: int = 6
     ) -> list[RetrievedChunk]:
         """Chỉ xếp hạng vector FAISS (để ghép EnsembleRetriever)."""
+        # No remote embedding adapter is ported to HTMemvid.
         if os.getenv("SKIP_MODEL_LOAD") == "1":
             return []
 
@@ -301,12 +426,21 @@ class HybridRetriever:
                 vs = load_vectorstore(use_cache=True)
                 if vs is not None:
                     fetch_k = max(30, top_k * 5)
-                    pairs = vs.similarity_search_with_score(query, k=fetch_k)
                     norms, bases = _selected_stem_aliases(selected_sources) if selected_sources else (set(), set())
+                    pairs = None
+                    if norms:
+                        # RET-01: rank only the in-scope vectors. A fixed global window
+                        # lets out-of-scope neighbours crowd the user's own chunks out.
+                        pairs = self._scoped_lc_pairs(vs, query, top_k, norms, bases)
+                        if pairs is None:
+                            logger.warning("retrieve_faiss_only: LC store lacks index access; "
+                                           "global window + post-filter (RET-01 not mitigated)")
+                    if pairs is None:
+                        pairs = vs.similarity_search_with_score(query, k=fetch_k)
                     by_id = self._by_id
                     out: list[RetrievedChunk] = []
                     for d, dist in pairs:
-                        stem = _norm_stem(d.metadata.get("source_stem") or d.metadata.get("video") or "")
+                        stem = _norm_stem(d.metadata.get("source_stem") or "")
                         if norms and not _chunk_visible_for_sources(stem, norms, bases):
                             continue
                         cid = d.metadata.get("chunk_id")
@@ -316,6 +450,11 @@ class HybridRetriever:
                         sc = float(dist)
                         if cid in by_id:
                             base = by_id[cid]
+                            # index.json may disagree with the docstore about the source
+                            # (stale meta, re-ingest). Under a scope the emitted record's
+                            # own source must pass too (review P2-6 on #300).
+                            if norms and not _chunk_visible_for_sources(base.video_stem, norms, bases):
+                                continue
                             out.append(
                                 RetrievedChunk(
                                     chunk_id=base.chunk_id,
@@ -337,7 +476,7 @@ class HybridRetriever:
                             break
                     return out[:top_k]
             except Exception as exc:
-                logger.warning("HybridRetriever.retrieve_faiss_only: LC path failed: %s", exc)
+                logger.warning("HybridRetriever.retrieve_faiss_only: LC path failed: %s", exception_kind(exc))
 
         if not self.index_path.exists():
             return []
@@ -352,28 +491,20 @@ class HybridRetriever:
             model = get_embedding_model(model_name)
             if model is None:
                 return []
+            _note_trace_embedding()
             qv = model.encode([query], convert_to_numpy=True).astype("float32")
 
         try:
-            idx = self._load_faiss_index()
-            D, I = idx.search(qv, max(10, top_k * 2))
-        except Exception as exc:
-            logger.warning("HybridRetriever.retrieve_faiss_only: legacy FAISS read/search failed: %s", exc)
-            return []
-
-        # PR#7: aliases một lần + _by_id lookup thay next()-scan — kết quả y hệt.
-        norms, bases = _selected_stem_aliases(selected_sources) if selected_sources else (set(), set())
-        raw: list[tuple[float, int]] = []
-        for dist, iid in zip(D[0].tolist(), I[0].tolist()):
-            if iid == -1:
-                continue
-            cid = int(iid)
+            idx = self._load_faiss_index(expected_dim=int(qv.shape[1]))
             if selected_sources:
-                found = self._by_id.get(cid)
-                if found and _chunk_visible_for_sources(found.video_stem, norms, bases):
-                    raw.append((float(dist), cid))
+                # RET-01: rank inside the scope (see scoped_faiss).
+                raw = self._scoped_legacy_hits(idx, qv, top_k, selected_sources)
             else:
-                raw.append((float(dist), cid))
+                D, I = idx.search(qv, max(10, top_k * 2))
+                raw = [(float(d), int(i)) for d, i in zip(D[0].tolist(), I[0].tolist()) if i != -1]
+        except Exception as exc:
+            logger.warning("HybridRetriever.retrieve_faiss_only: legacy FAISS read/search failed: %s", exception_kind(exc))
+            return []
 
         out_legacy: list[RetrievedChunk] = []
         for dist, cid in raw:

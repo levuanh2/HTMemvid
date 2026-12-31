@@ -20,6 +20,7 @@ Backend cắm-rút qua RERANK_BACKEND:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import threading
@@ -27,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import List, Optional, Protocol, Tuple, runtime_checkable
 
+from app.log_privacy import exception_kind
 from shared.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -73,8 +75,13 @@ class CrossEncoderReranker:
                 if self._model is None:
                     from sentence_transformers import CrossEncoder
 
+                    from shared.device import torch_device
+
                     # max_length tránh OOM với chunk dài; bge-reranker-v2-m3 tới 8K.
-                    self._model = CrossEncoder(self.model_name, max_length=512)
+                    # Đặt device TƯỜNG MINH: CrossEncoder tự dò CUDA, nên nếu không
+                    # nói rõ thì nó có thể lên GPU trong khi các model khác ở CPU —
+                    # tốn VRAM ngoài dự tính và làm số đo không tái lập được.
+                    self._model = CrossEncoder(self.model_name, max_length=512, device=torch_device())
         return self._model
 
     def rerank(
@@ -136,11 +143,16 @@ class LLMReranker:
         # 'grade' → factual temperature (≈0): chấm điểm 0-10 cần tất định, không "sáng tạo".
         self.feature = feature
 
-    def _score_one(self, query: str, text: str) -> float:
+    def _score_one(
+        self, query: str, text: str, *, usage_context=None,
+        usage_attempt_id: str = "query-rerank:0:0",
+    ) -> float:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         from app.clients.llm_factory import get_llm, lc_ai_message_text
 
+        # HTMemvid provider factory does not have a quota-accounting service; the
+        # usage arguments remain compatibility metadata only for later composition.
         llm = get_llm(feature=self.feature)
         prompt = f"Câu hỏi: {query}\n\nĐoạn văn bản:\n{(text or '')[:2000]}"
         out = llm.invoke(
@@ -152,11 +164,18 @@ class LLMReranker:
         return float(m.group()) if m else 0.0
 
     def rerank(
-        self, query: str, texts: List[str], *, top_n: Optional[int] = None
+        self, query: str, texts: List[str], *, top_n: Optional[int] = None,
+        usage_context=None, attempt_prefix: str = "query-rerank:0",
     ) -> List[Tuple[int, float]]:
         if not texts:
             return []
-        scored = [(i, self._score_one(query, t)) for i, t in enumerate(texts)]
+        scored = [
+            (i, self._score_one(
+                query, t, usage_context=usage_context,
+                usage_attempt_id=f"{attempt_prefix}:{i}",
+            ))
+            for i, t in enumerate(texts)
+        ]
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[: _clip_top_n(len(scored), top_n)]
 
@@ -178,7 +197,7 @@ def _build_reranker(backend: str, model_name: str, batch_size: int) -> Reranker:
         return CohereReranker(model_name)
     if backend == "llm":
         return LLMReranker()
-    logger.warning("RERANK_BACKEND không hợp lệ (%s) → identity.", backend)
+    logger.warning("RERANK_BACKEND không hợp lệ → identity.")
     return _IDENTITY
 
 
@@ -186,11 +205,12 @@ def get_reranker() -> Reranker:
     """Singleton. SKIP_MODEL_LOAD=1 hoặc lỗi build → IdentityReranker."""
     global _reranker_cache, _reranker_key
 
-    if os.getenv("SKIP_MODEL_LOAD") == "1":
-        return _IDENTITY
-
     s = get_settings()
     if not s.rerank_enabled:
+        return _IDENTITY
+
+    # Preserve the HTMemvid offline/CI skip model behaviour, including remote backends.
+    if os.getenv("SKIP_MODEL_LOAD") == "1":
         return _IDENTITY
 
     key = f"{s.rerank_backend}|{s.rerank_model}|{s.rerank_batch}"
@@ -200,26 +220,116 @@ def get_reranker() -> Reranker:
     try:
         _reranker_cache = _build_reranker(s.rerank_backend, s.rerank_model, s.rerank_batch)
     except Exception as exc:  # pragma: no cover - phòng thủ
-        logger.warning("get_reranker: build thất bại (%s) → identity.", exc)
+        logger.warning("get_reranker: build thất bại (%s) → identity.", exception_kind(exc))
         _reranker_cache = _IDENTITY
     _reranker_key = key
     return _reranker_cache
 
 
-def rerank_texts(
-    query: str, texts: List[str], *, top_n: Optional[int] = None
-) -> List[Tuple[int, float]]:
-    """Wrapper an toàn: trả [(index, score)]; mọi lỗi predict → giữ nguyên thứ tự."""
+# Trạng thái một lượt rerank — một bộ từ vựng cho mọi tầng (graph, log, trace):
+#   applied  : reranker thật trả điểm; thứ tự và điểm là của nó.
+#   skipped  : không có reranker để chạy (tắt cờ, backend identity, SKIP_MODEL_LOAD với
+#              backend cục bộ). Thứ tự giữ nguyên, KHÔNG có điểm.
+#   fallback : reranker được gọi nhưng lỗi / trả rỗng / quá hạn. Thứ tự giữ nguyên, cắt
+#              top_n, KHÔNG có điểm.
+#   failed   : node rerank ném lỗi ngoài dự kiến (graph tự gán). Như fallback.
+# Chỉ `applied` được phép đưa điểm vào CRAG grade: các trạng thái còn lại trả điểm 0.0
+# của IdentityReranker, mà sigmoid(0.0) = 0.5 thì vượt ngưỡng `correct`.
+RERANK_APPLIED = "applied"
+RERANK_SKIPPED = "skipped"
+RERANK_FALLBACK = "fallback"
+RERANK_FAILED = "failed"
+
+# Thang điểm mỗi backend trả về — điểm phải đưa về (0, 1) đúng cách trước khi so ngưỡng.
+#   logit       : số thực bất kỳ → sigmoid.
+#   probability : đã nằm trong [0, 1] (Cohere `relevance_score`) → giữ nguyên.
+#                 Áp sigmoid lên nó (như trước) nén về [0.5, 0.73] → mọi chunk "correct".
+#   scale_0_10  : LLMReranker hỏi số 0-10 → chia 10.
+SCORE_LOGIT = "logit"
+SCORE_PROBABILITY = "probability"
+SCORE_SCALE_0_10 = "scale_0_10"
+
+
+def score_kind_of(reranker) -> str:
+    """Thang điểm của một reranker. CrossEncoder: hỏi activation thật của model vì
+    sentence-transformers đổi mặc định giữa các phiên bản (Sigmoid với 1 nhãn ở bản mới)."""
+    if isinstance(reranker, CohereReranker):
+        return SCORE_PROBABILITY
+    if isinstance(reranker, LLMReranker):
+        return SCORE_SCALE_0_10
+    if isinstance(reranker, CrossEncoderReranker):
+        model = reranker._model
+        act = None
+        if model is not None:
+            act = getattr(model, "activation_fn", None) or getattr(model, "default_activation_function", None)
+        # nn.Sigmoid() là module (tên ở type), torch.sigmoid là hàm (tên ở __name__).
+        name = f"{type(act).__name__} {getattr(act, '__name__', '')}".lower() if act is not None else ""
+        return SCORE_PROBABILITY if "sigmoid" in name else SCORE_LOGIT
+    return SCORE_LOGIT
+
+
+def to_unit_interval(score: float, kind: str) -> float:
+    """Đưa một điểm rerank về [0, 1] theo đúng thang của backend."""
+    s = float(score)
+    if kind == SCORE_PROBABILITY:
+        return min(1.0, max(0.0, s))
+    if kind == SCORE_SCALE_0_10:
+        return min(1.0, max(0.0, s / 10.0))
+    # logit — chặn để exp không tràn.
+    s = max(-60.0, min(60.0, s))
+    return 1.0 / (1.0 + math.exp(-s))
+
+
+def rerank_texts_with_status(
+    query: str, texts: List[str], *, top_n: Optional[int] = None,
+    usage_context=None, attempt_prefix: str = "query-rerank:0",
+) -> Tuple[List[Tuple[int, float]], str, str]:
+    """Như `rerank_texts` nhưng nói thật chuyện gì đã xảy ra.
+
+    Trả `(ranked, status, score_kind)`. `status` theo bộ từ vựng ở trên. Khi status khác
+    `applied`, `ranked` là thứ tự gốc cắt top_n với điểm 0.0 — người gọi KHÔNG được coi
+    các điểm đó là độ liên quan."""
     if not texts:
-        return []
+        return [], RERANK_SKIPPED, SCORE_LOGIT
     reranker = get_reranker()
+    if reranker is _IDENTITY or isinstance(reranker, IdentityReranker):
+        return _IDENTITY.rerank(query, texts, top_n=top_n), RERANK_SKIPPED, SCORE_LOGIT
     try:
-        out = reranker.rerank(query, texts, top_n=top_n)
+        if isinstance(reranker, LLMReranker):
+            out = reranker.rerank(
+                query, texts, top_n=top_n, usage_context=usage_context,
+                attempt_prefix=attempt_prefix,
+            )
+        else:
+            out = reranker.rerank(query, texts, top_n=top_n)
         if out:
-            return out
+            # Do not let an invalid/duplicate position or non-finite score turn into
+            # an applied evidence score in the later graph. Backend output is untrusted.
+            seen = set()
+            for position, score in out:
+                if (type(position) is not int or not 0 <= position < len(texts) or
+                        position in seen or not math.isfinite(float(score))):
+                    raise ValueError("invalid_reranker_result")
+                seen.add(position)
+            return out[:_clip_top_n(len(out), top_n)], RERANK_APPLIED, score_kind_of(reranker)
+        logger.warning("rerank_texts: reranker trả rỗng → giữ nguyên thứ tự.")
     except Exception as exc:
-        logger.warning("rerank_texts: predict thất bại (%s) → giữ nguyên thứ tự.", exc)
-    return _IDENTITY.rerank(query, texts, top_n=top_n)
+        logger.warning("rerank_texts: predict thất bại (%s) → giữ nguyên thứ tự.", exception_kind(exc))
+    return _IDENTITY.rerank(query, texts, top_n=top_n), RERANK_FALLBACK, SCORE_LOGIT
+
+
+def rerank_texts(
+    query: str, texts: List[str], *, top_n: Optional[int] = None,
+    usage_context=None, attempt_prefix: str = "query-rerank:0",
+) -> List[Tuple[int, float]]:
+    """Wrapper an toàn: trả [(index, score)]; mọi lỗi predict → giữ nguyên thứ tự.
+
+    Giữ cho người gọi cũ. Ai cần biết rerank có thật sự chạy không thì dùng
+    `rerank_texts_with_status`."""
+    ranked, _status, _kind = rerank_texts_with_status(
+        query, texts, top_n=top_n, usage_context=usage_context, attempt_prefix=attempt_prefix,
+    )
+    return ranked
 
 
 def warmup(timeout_sec: float = 120.0) -> None:
@@ -264,7 +374,7 @@ def warmup(timeout_sec: float = 120.0) -> None:
             try:
                 _load()
             except Exception as exc:
-                logger.warning("rerank.warmup: bỏ qua (%s).", exc)
+                logger.warning("rerank.warmup: bỏ qua (%s).", exception_kind(exc))
             return
 
         # KHÔNG dùng `with ThreadPoolExecutor` (shutdown(wait=True) sẽ chặn tới khi load
@@ -276,7 +386,7 @@ def warmup(timeout_sec: float = 120.0) -> None:
         except FuturesTimeout:
             logger.warning("rerank.warmup: nạp model quá %ss → nạp tiếp ở nền, node tự xử lý.", timeout_sec)
         except Exception as exc:
-            logger.warning("rerank.warmup: bỏ qua (%s).", exc)
+            logger.warning("rerank.warmup: bỏ qua (%s).", exception_kind(exc))
         finally:
             ex.shutdown(wait=False)
 

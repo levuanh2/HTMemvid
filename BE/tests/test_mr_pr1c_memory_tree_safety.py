@@ -14,6 +14,10 @@ from app.domains.vectorstore import chunk_text_store
 from app.domains.vectorstore.owner_index import text_digest
 
 
+REAL_LOAD = tree._load_memory_index
+REAL_TREES = tree._load_memory_trees
+
+
 @pytest.fixture
 def corpus(tmp_path, monkeypatch):
     for key in ("MEMORY_TREE_ROUTE_POLICY", "MEMORY_TREE_MIN_SIMILARITY",
@@ -38,11 +42,16 @@ def corpus(tmp_path, monkeypatch):
              for s in ("beta", "alpha")]
     trees = [dict(**row, nodes=[dict(**row, chunk_refs=[7, 8, 90, 0, 0, *range(1, 7)],
                                      summary="unsafe")]) for row in reversed(nodes)]
-    model = Mock()
+    from langchain_core.embeddings.fake import FakeEmbeddings
+    model = Mock(spec=FakeEmbeddings)
+    model.encode = Mock()
+    for row in trees:
+        row.update(memory_producer=tree._producer(model), embedding_dim=2,
+                   embedding_model_name=tree._get_current_model_name())
     model.encode.return_value = np.array([[1., 0.]])
     monkeypatch.setattr(tree, "_require_mem_model", lambda: model)
-    monkeypatch.setattr(tree, "_load_memory_index", lambda: (
-        index, dict(nodes=nodes, embedding_model_name=tree._get_current_model_name())))
+    monkeypatch.setattr(tree, "_load_memory_index", lambda **kw: (
+        index, dict(nodes=nodes, memory_producer=tree._producer(model), embedding_model_name=tree._get_current_model_name())))
     monkeypatch.setattr(tree, "_load_memory_trees", lambda: trees)
     monkeypatch.setattr(tree, "ask_ai", Mock(return_value="answer"))
     monkeypatch.setattr(chunk_text_store, "get_text", lambda *a: pytest.fail("legacy read"))
@@ -115,7 +124,7 @@ def test_route_and_identity(corpus, monkeypatch):
     cand["route"] = "memory"
     assert tree.answer_from_memory_candidates(q, cand, retriever=corpus) is None
     tree.ask_ai.assert_not_called()
-    monkeypatch.setenv("MEMORY_TREE_THRESHOLD_IDENTITY", tree._identity_label())
+    monkeypatch.setenv("MEMORY_TREE_THRESHOLD_IDENTITY", tree._identity_label(tree._producer(tree._require_mem_model())))
     assert tree.find_memory_candidates(q, retriever=corpus)["route"] == "memory"
     monkeypatch.setenv("MEMORY_TREE_MIN_SIMILARITY", "0.9")
     assert tree.find_memory_candidates(q, retriever=corpus)["route"] == "hybrid"
@@ -193,3 +202,141 @@ def test_real_qr_generation_and_revocation(corpus, monkeypatch):
 
     tree.ask_ai.side_effect = revoke
     assert tree.answer_from_memory_candidates("Tóm tắt", cand, retriever=corpus) is None
+
+
+@pytest.fixture
+def disk(corpus, monkeypatch):
+    """Real builder, JSON, FAISS writer and loader. Only the model and input are synthetic."""
+    from app.domains.ingest.late_chunk import LateChunkEncoder
+    from app.clients.llm_factory import LangChainEmbeddingAdapter
+    from app.domains.vectorstore import store
+    from langchain_huggingface import HuggingFaceEmbeddings
+
+    monkeypatch.setenv("SKIP_MODEL_LOAD", "0")
+    monkeypatch.setenv("EMBEDDING_MODEL_NAME", "fixture-model")
+    monkeypatch.setenv("LATE_CHUNKING", "1")
+    monkeypatch.setattr(tree, "_load_memory_index", REAL_LOAD)
+    monkeypatch.setattr(tree, "_load_memory_trees", REAL_TREES)
+    for key in ("MEMORY_TREES_PATH", "MEMORY_INDEX_PATH", "MEMORY_INDEX_META_PATH"):
+        monkeypatch.setattr(tree, key, corpus.index_dir / getattr(tree, key).name)
+    monkeypatch.setattr(tree, "_load_index_meta", lambda: {
+        str(i): dict(video="alpha_20250101_000000.mp4", text=str(i)) for i in range(2)})
+    monkeypatch.setattr(chunk_text_store, "get_text", lambda cid: str(cid))
+    monkeypatch.setattr(tree, "_llm_summarize_for_memory", lambda text, level: text)
+    monkeypatch.setattr(tree, "_simple_section_group", lambda chunks: [
+        dict(title=str(i), chunk_ids=[str(i)]) for i in range(2)])
+    late = Mock(spec=LateChunkEncoder)
+    late.model_name = "fixture-model"
+    direct = Mock(spec=LangChainEmbeddingAdapter)
+    hf = Mock(spec=HuggingFaceEmbeddings)
+    hf.model_name = "fixture-model"
+    monkeypatch.setattr(store, "get_embeddings", lambda: hf)
+    late.encode.side_effect = lambda texts, **kw: np.array(
+        [[0., 1.] if t == "1" else [1., 0.] for t in texts])
+    direct.encode.side_effect = lambda texts, **kw: np.array(
+        [[1., 0.] if t == "1" else [0., 1.] for t in texts])
+    monkeypatch.setattr(tree, "_require_mem_model", lambda: late)
+    assert tree.build_memory_tree_for_sources(["alpha"])["built_for"] == ["alpha"]
+    late.encode.reset_mock()
+    tree.ask_ai.reset_mock()
+    monkeypatch.setenv("MEMORY_TREE_MIN_SIMILARITY", ".9")
+    monkeypatch.setenv("MEMORY_TREE_THRESHOLD_IDENTITY", "local/fixture-model/mean_late")
+    return corpus, late, direct
+
+
+QUESTION = "Đề mục A là gì?"
+
+
+def test_same_dimension_switch_requires_explicit_rebuild(disk, monkeypatch):
+    corpus, late, direct = disk
+
+    def find():
+        return tree.find_memory_candidates(QUESTION, top_k=1, retriever=corpus)
+
+    cand = find()
+    assert cand["route"] == "memory" and cand["evidence_chunk_ids"] == ["0"]
+    assert tree.answer_from_memory_candidates(QUESTION, cand, top_k=1, retriever=corpus)
+    assert [call.args[0] for call in late.encode.call_args_list] == [
+        ["dimension_check"], [QUESTION], ["dimension_check"], [QUESTION]]
+    files = [tree.MEMORY_INDEX_META_PATH, tree.MEMORY_INDEX_PATH, tree.MEMORY_TREES_PATH]
+    before = [path.read_bytes() for path in files]
+    monkeypatch.setenv("LATE_CHUNKING", "0")
+    monkeypatch.setenv("MEMORY_TREE_THRESHOLD_IDENTITY", "local/fixture-model/encode")
+    monkeypatch.setattr(tree, "_require_mem_model", lambda: direct)
+    assert find() is None
+    assert before == [path.read_bytes() for path in files]
+    tree.rebuild_memory_index()
+    assert find() is None
+    tree.build_memory_tree_for_sources(["alpha"])
+    fresh = find()
+    assert fresh["route_reason"] == "calibrated_above_threshold"
+    assert fresh["evidence_chunk_ids"] == ["0"]
+
+
+def test_second_encode_failure(disk):
+    corpus, late, _ = disk
+    late.encode.side_effect = [np.ones((1, 2)), RuntimeError("synthetic temporary model unavailable")]
+    assert tree.find_memory_candidates(QUESTION, retriever=corpus) is None
+    assert late.encode.call_count == 2
+    tree.ask_ai.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("unavailable"), TimeoutError("timeout")])
+def test_generation_failure_has_no_result(disk, failure):
+    corpus, _, _ = disk
+    cand = tree.find_memory_candidates(QUESTION, retriever=corpus)
+    tree.ask_ai.side_effect = failure
+    assert tree.answer_from_memory_candidates(QUESTION, cand, retriever=corpus) is None
+    tree.ask_ai.assert_called_once()
+
+
+@pytest.mark.parametrize("damage", ["tree", "mixed", "metadata", "faiss", "encoder"])
+def test_unknown_or_mixed_artifacts_cannot_route(disk, monkeypatch, damage):
+    corpus, _, _ = disk
+    monkeypatch.setenv("MEMORY_TREE_ROUTE_POLICY", "legacy")
+    trees = REAL_TREES()
+    meta = json.loads(tree.MEMORY_INDEX_META_PATH.read_text())
+    if damage == "tree":
+        trees[0].pop("memory_producer")
+        tree._save_memory_trees(trees)
+    elif damage == "mixed":
+        other = dict(trees[0], source_stem="beta", tree_id="other",
+                     memory_producer=dict(trees[0]["memory_producer"], embedding_strategy="encode"))
+        tree._save_memory_trees(trees + [other])
+        tree.rebuild_memory_index()
+        assert json.loads(tree.MEMORY_INDEX_META_PATH.read_text())["memory_producer"] is None
+    elif damage == "metadata":
+        meta.pop("memory_producer")
+        tree.MEMORY_INDEX_META_PATH.write_text(json.dumps(meta))
+        assert REAL_LOAD()[0] is not None  # Historical one-shot loader
+    elif damage == "faiss":
+        other = faiss.IndexFlatL2(2)
+        other.add(np.zeros((3, 2), dtype="float32"))
+        faiss.write_index(other, str(tree.MEMORY_INDEX_PATH))
+    else:
+        monkeypatch.setattr(tree, "_require_mem_model", lambda: object())
+    assert tree.find_memory_candidates(QUESTION, retriever=corpus) is None
+    tree.ask_ai.assert_not_called()
+
+
+def test_calibration_uses_live_encoder_instead_of_environment(disk, monkeypatch):
+    corpus, _, _ = disk
+    monkeypatch.setenv("LATE_CHUNKING", "0")
+    monkeypatch.setenv("MEMORY_TREE_THRESHOLD_IDENTITY", "local/fixture-model/encode")
+    cand = tree.find_memory_candidates(QUESTION, retriever=corpus)
+    assert cand["route"] == "hybrid"
+
+
+def test_cancel_after_generation_discards_response(disk):
+    corpus, _, _ = disk
+    cand = tree.find_memory_candidates(QUESTION, retriever=corpus)
+    assert tree.answer_from_memory_candidates(
+        QUESTION, cand, retriever=corpus, cancel_cb=lambda: tree.ask_ai.called) is None
+    tree.ask_ai.assert_called_once()
+
+
+def test_programming_error_remains_visible(disk):
+    corpus, late, _ = disk
+    late.encode.side_effect = [np.ones((1, 2)), TypeError("bad argument")]
+    with pytest.raises(TypeError, match="bad argument"):
+        tree.find_memory_candidates(QUESTION, retriever=corpus)

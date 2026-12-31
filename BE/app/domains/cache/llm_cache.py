@@ -614,11 +614,10 @@ def judge_reuse(
         from app.clients.llm_factory import get_llm
 
         def _ask() -> str:
-            llm = get_llm(
-                "chat",
-                usage_context=usage_context,
-                usage_attempt_id=usage_attempt_id if usage_context is not None else None,
-            )
+            # HTMemvid's local factory is get_llm(feature) only: no usage accounting was
+            # ported from StudyMap (S6-PD-001). Passing StudyMap's usage kwargs raised
+            # TypeError here, so every borderline judge silently became a miss.
+            llm = get_llm("chat")
             resp = llm.invoke(_JUDGE_PROMPT.format(cached_q=cached_q[:300], new_q=new_q[:300]))
             return str(getattr(resp, "content", None) or resp)
 

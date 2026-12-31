@@ -2,7 +2,6 @@
 import os
 import re
 import json
-import hashlib
 from typing import List, Dict, Tuple, Optional
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,6 +12,7 @@ from qrcode import constants
 import cv2
 
 from app.domains.vectorstore.store import append_to_index
+from app.domains.ingest import video_utils
 from app.domains.ingest.video_utils import save_qr_frames_to_video
   # giữ nguyên hàm cũ để lưu video
 # Ngưỡng an toàn cho QR code (version 40, error correction L)
@@ -21,40 +21,38 @@ MAX_QR_CHARS = 2300  # ước lượng an toàn cho tiếng Việt/Anh (khoảng
 # Giới hạn thực tế khi đã có prefix metadata (đã trừ buffer cho metadata + checksum)
 SAFE_CHUNK_CHARS = 1700  # Đảm bảo sau khi thêm prefix vẫn < MAX_QR_CHARS
 
-# Định dạng prefix metadata trong text QR – dễ parse, khó conflict
-QR_METADATA_PREFIX = "[METADATA:"
-QR_METADATA_SUFFIX = "]"
+# Định dạng payload QR: định nghĩa DUY NHẤT ở video_utils (ghi và đọc dùng chung).
+QR_METADATA_PREFIX = video_utils.QR_METADATA_PREFIX
+QR_METADATA_SUFFIX = video_utils.QR_METADATA_SUFFIX
+
+
 def _compute_checksum(text: str) -> str:
-    # CRC-like nhẹ: SHA256 nhưng cắt ngắn để tiết kiệm dung lượng QR
-    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
+    # SHA256 cắt 16 hex trên text nguyên văn (decoder cũng không strip) → checksum khớp.
+    return video_utils.qr_checksum(text)
+
 
 def _make_metadata_string(parent_id: str, order: int | str, total: int | str, video_name: str, timestamp: str, checksum: str) -> str:
     """
-        Tạo chuỗi metadata chuẩn để nhúng vào đầu text QR
-        Ví dụ: [METADATA:parent=1000,order=1/5,video=doc.mp4,ts=2025-12-17T12:34:56]
+        Tạo chuỗi metadata chuẩn để nhúng vào đầu text QR (checksum luôn là trường cuối,
+        có dấu "]" đóng). Payload = metadata + " " + text.
+        Ví dụ: [METADATA:parent=1000,order=1,total=5,video=doc_pdf,ts=2025-12-17T12:34:56,checksum=0123456789abcdef]
     """
-    return f"{QR_METADATA_PREFIX}parent={parent_id},order={order},video={video_name},ts={timestamp},checksum={checksum}"
-def _extract_metadata_from_text(text:str)->dict[str, str]|None:
+    sv = video_utils.sanitize_meta_value
+    return (
+        f"{QR_METADATA_PREFIX}parent={sv(parent_id)},order={sv(order)},total={sv(total)},"
+        f"video={sv(video_name)},ts={sv(timestamp)},checksum={checksum}{QR_METADATA_SUFFIX}"
+    )
+
+
+def _extract_metadata_from_text(text: str) -> dict[str, str] | None:
     """
-        Parse metadata từ text QR nếu có prefix
-        Trả về dict hoặc None nếu không có
+        Parse metadata từ text QR nếu có prefix (không kiểm checksum).
+        Trả về dict hoặc None nếu không có / sai cấu trúc.
     """
-    if not text.startswith(QR_METADATA_PREFIX):
-        return None
-    try:
-        end_pos=text.find(QR_METADATA_SUFFIX)
-        if end_pos == -1:
-            return None
-        meta_str=text[len(QR_METADATA_PREFIX):end_pos]
-        parts=meta_str.split(',')
-        meta={}
-        for part in parts:
-            if '=' in part:
-                k,v=part.split('=',1)
-                meta[k.strip()]=v.strip()
-        return meta
-    except:
-        return None
+    meta, _body = video_utils.parse_qr_payload(text)
+    return meta
+
+
 def _split_long_chunk(chunk_text:str,max_chars:int=MAX_QR_CHARS)->list[str] :
     """
         Chia chunk dài thành các sub-chunk nhỏ hơn max_chars

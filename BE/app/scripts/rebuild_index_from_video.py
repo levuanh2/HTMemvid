@@ -1,4 +1,3 @@
-import hashlib
 import os
 import shutil
 from collections import defaultdict
@@ -6,40 +5,24 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.domains.vectorstore.store import append_to_index
-from app.domains.ingest.video_utils import decode_video_qr
-QR_METADATA_PREFIX = "[METADATA:"
-QR_METADATA_SUFFIX = "]"
+from app.domains.ingest.video_utils import decode_video_qr_payloads, parse_qr_payload, qr_checksum
 
 
 def _parse_qr_text(decoded_text: str) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
     """
-    Parse decoded QR payload:
-    [METADATA:parent=...,order=...,video=...,ts=...,checksum=...] <chunk_text>
+    Parse decoded QR payload (định dạng mới có "]" và định dạng cũ thiếu "]"):
+    [METADATA:parent=...,order=...,total=...,video=...,ts=...,checksum=...] <chunk_text>
     """
     if not decoded_text or not isinstance(decoded_text, str):
         return None, None
-    if not decoded_text.startswith(QR_METADATA_PREFIX):
+    meta, chunk_text = parse_qr_payload(decoded_text)
+    if not meta or chunk_text is None:
         return None, None
-
-    end_pos = decoded_text.find(QR_METADATA_SUFFIX)
-    if end_pos == -1:
-        return None, None
-
-    meta_str = decoded_text[len(QR_METADATA_PREFIX):end_pos]
-    chunk_text = decoded_text[end_pos + 1:].strip()
-
-    meta: Dict[str, str] = {}
-    for part in (meta_str.split(",")):
-        if "=" not in part:
-            continue
-        k, v = part.split("=", 1)
-        meta[k.strip()] = v.strip()
-
     return meta, chunk_text
 
 
 def _checksum16(text: str) -> str:
-    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
+    return qr_checksum(text)
 
 
 def _order_to_tuple(order_raw: Optional[str], fallback_rank: int) -> Tuple[int, int, int]:
@@ -115,14 +98,14 @@ def rebuild_faiss_index_from_videos(
         for i, v in enumerate(video_files):
             print(f"[REBUILD] decoding video: {v.name}")
             try:
-                decoded_list = decode_video_qr(str(v))
+                # [(frame_index, meta, text)] — chỉ frame đọc được và đúng checksum
+                decoded_list = decode_video_qr_payloads(str(v))
             except Exception as exc:
                 print(f"[REBUILD] decode failed video={v.name} err={exc}")
                 continue
 
-            for rank, decoded_text in enumerate(decoded_list):
+            for rank, (_frame_index, meta, chunk_text) in enumerate(decoded_list):
                 decoded_count += 1
-                meta, chunk_text = _parse_qr_text(decoded_text)
                 if not meta or chunk_text is None:
                     skipped_count += 1
                     continue

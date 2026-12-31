@@ -52,6 +52,12 @@ def test_raises_when_no_codec_produces_valid_file(tmp_path, monkeypatch):
         vu.save_qr_frames_to_video(_frames(), prefix="doc")
 
 
+class _EchoDet:
+    """Bộ đọc giả: frame chính là chuỗi payload."""
+    def detectAndDecode(self, frame):
+        return frame, None, None
+
+
 def test_decode_video_qr_preserves_order(monkeypatch):
     import hashlib
     import app.domains.ingest.video_utils as vu
@@ -64,8 +70,9 @@ def test_decode_video_qr_preserves_order(monkeypatch):
             self._i = 0
         def read(self):
             frames = [
-                f"[METADATA:parent=0,order=1,video=d.mp4,ts=t,checksum={c1}] alpha",
-                f"[METADATA:parent=1,order=1,video=d.mp4,ts=t,checksum={c2}] beta"
+                f"[METADATA:parent=0,order=1,total=1,video=d.mp4,ts=t,checksum={c1}] alpha",
+                "khung hỏng",  # frame 1 không có metadata hợp lệ → bị bỏ, index frame sau giữ nguyên
+                f"[METADATA:parent=1,order=1,total=1,video=d.mp4,ts=t,checksum={c2}] beta",
             ]
             if self._i >= len(frames):
                 return False, None
@@ -75,21 +82,15 @@ def test_decode_video_qr_preserves_order(monkeypatch):
         def release(self):
             pass
 
-    class _Det:
-        def detectAndDecode(self, frame):
-            return frame, None, None
-
     monkeypatch.setattr(vu.cv2, "VideoCapture", _Cap)
-    monkeypatch.setattr(vu.cv2, "QRCodeDetector", _Det)
+    monkeypatch.setattr(vu, "_detectors", lambda: [_EchoDet()])
 
     out = vu.decode_video_qr("d.mp4")
-    assert [fi for fi, _ in out] == [0, 1], "phải giữ thứ tự frame"
-    assert [t for _, t in out] == ["alpha", "beta"]
+    # "khung hỏng" là QR văn bản thuần (không metadata) → vẫn được trả nguyên văn
+    assert out == [(0, "alpha"), (1, "khung hỏng"), (2, "beta")]
 
 
-def test_decode_frame(monkeypatch):
-    import app.domains.ingest.video_utils as vu
-
+def _frame_cap(payload):
     class _Cap:
         def __init__(self, path):
             self.pos = 0
@@ -97,19 +98,34 @@ def test_decode_frame(monkeypatch):
             self.pos = val
         def read(self):
             if self.pos == 2:
-                return True, "[METADATA:parent=0,order=1,video=d.mp4,ts=t,checksum=xyz] hello frame"
+                return True, payload
             return False, None
         def release(self):
             pass
-
-    class _Det:
-        def detectAndDecode(self, frame):
-            return frame, None, None
-
-    monkeypatch.setattr(vu.cv2, "VideoCapture", _Cap)
-    monkeypatch.setattr(vu.cv2, "QRCodeDetector", _Det)
-
-    out = vu.decode_frame("d.mp4", 2)
-    assert out == "hello frame"
+    return _Cap
 
 
+def test_decode_frame_verifies_checksum(monkeypatch):
+    import app.domains.ingest.video_utils as vu
+
+    good = vu.qr_checksum("hello frame")
+    monkeypatch.setattr(vu, "_detectors", lambda: [_EchoDet()])
+
+    monkeypatch.setattr(vu.cv2, "VideoCapture", _frame_cap(
+        f"[METADATA:parent=0,order=1,total=1,video=d.mp4,ts=t,checksum={good}] hello frame"))
+    assert vu.decode_frame("d.mp4", 2) == "hello frame"
+
+    monkeypatch.setattr(vu.cv2, "VideoCapture", _frame_cap(
+        "[METADATA:parent=0,order=1,total=1,video=d.mp4,ts=t,checksum=0000000000000000] hello frame"))
+    assert vu.decode_frame("d.mp4", 2) is None, "sai checksum phải trả None, không trả text sai"
+
+
+def test_decode_frame_reads_legacy_payload_without_closing_bracket(monkeypatch):
+    """Video ghi trước bản sửa thiếu "]" đóng metadata: vẫn tách đúng và kiểm được checksum."""
+    import app.domains.ingest.video_utils as vu
+
+    text = "Mảng a[0] = 5 và [ghi chú]"
+    legacy = f"[METADATA:parent=3,order=1,video=d_pdf,ts=2026-01-01T00:00:00,checksum={vu.qr_checksum(text)} {text}"
+    monkeypatch.setattr(vu, "_detectors", lambda: [_EchoDet()])
+    monkeypatch.setattr(vu.cv2, "VideoCapture", _frame_cap(legacy))
+    assert vu.decode_frame("d.mp4", 2) == text

@@ -640,6 +640,11 @@ def rebuild_lc_index_from_meta(meta: Dict[str, Any]) -> None:
                 metadata={
                     "chunk_id": cid,
                     "video": v.get("video") or "",
+                    # Rebuild copies only the explicit source binding from the
+                    # authoritative metadata row. Missing legacy fields stay
+                    # missing; the owner retriever still validates both against
+                    # the current registry, never synthesizes IDs from filenames.
+                    **{key: v[key] for key in ("source_id", "source_stem") if key in v},
                 },
             )
         )

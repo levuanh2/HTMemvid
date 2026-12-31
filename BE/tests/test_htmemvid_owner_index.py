@@ -314,3 +314,68 @@ def test_restored_video_row_recovers_without_derived_sqlite(corpus, monkeypatch)
     (dest / "videos" / video.name).write_bytes(b"not a video")
     with pytest.raises(AllowlistError, match="owned_chunk_text_unavailable"):
         read_owned_texts(snap, decode_frame=actual_decode)
+
+
+def test_lc_append_rebuild_preserves_owner_mapping_without_inventing_legacy_ids(tmp_path, monkeypatch):
+    """Ordinary LC append -> rebuild must still return the same authorized chunk IDs."""
+    from app.domains.vectorstore import store, chunk_text_store
+    from langchain_core.embeddings.fake import FakeEmbeddings
+
+    class DeterministicFixture(FakeEmbeddings):
+        def embed_documents(self, texts):
+            return [[float(i + 1)] + [0.] * 383 for i, _ in enumerate(texts)]
+
+        def embed_query(self, text):
+            return [1.] + [0.] * 383
+
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    monkeypatch.setenv("USE_LC_VECTOR_STORE", "1")
+    monkeypatch.setenv("SKIP_MODEL_LOAD", "1")
+    monkeypatch.setenv("STORE_PREFIX_EMBEDDINGS", "0")
+    monkeypatch.setattr(store, "INDEX_DIR", index_dir)
+    monkeypatch.setattr(store, "INDEX_PATH", str(index_dir / "index.faiss"))
+    monkeypatch.setattr(store, "META_PATH", str(index_dir / "index.json"))
+    monkeypatch.setattr(store, "_skip_faiss_in_ci", lambda: False)
+    fixture = DeterministicFixture(size=384)
+    monkeypatch.setattr(store, "get_embeddings", lambda: fixture)
+    chunk_text_store.reset_cache()
+
+    rows = [
+        {"source_id": "id-a", "source_stem": "doc_a"},
+        {"source_id": "id-b", "source_stem": "doc_b"},
+        {"source_stem": "doc_a"},  # no source ID; never infer it from the filename
+        {"source_id": "id-b", "source_stem": "doc_a"},  # misbound
+        {"source_id": "id-a"},  # no stem; never infer it from the registry
+    ]
+    texts = ["alpha owned", "beta foreign", "unbound stem", "misbound", "unbound id"]
+    identity = store.embedding_identity()
+    vectors = np.asarray(fixture.embed_documents(texts), dtype="float32")
+    ids = store.append_to_index(texts, custom_metadata=rows, embeddings=vectors,
+                                vector_identity=identity)
+    assert ids == [0, 1, 2, 3, 4]
+    roster = index_dir / "source_registry.json"
+    _write(roster, {"id-a": {"source_stem": "doc_a", "user_id": "A", "status": "ready"},
+                    "id-b": {"source_stem": "doc_b", "user_id": "B", "status": "ready"}})
+
+    def assert_retrieval_contract():
+        vs = store.load_vectorstore()
+        assert vs is not None and vs.index.ntotal == len(ids)
+        actual = {doc.metadata["chunk_id"]: doc.metadata for doc in vs.docstore._dict.values()}
+        for cid, expected in enumerate(rows):
+            assert {k: actual[cid][k] for k in ("source_id", "source_stem")
+                    if k in actual[cid]} == expected
+        for owner, stem, expected_id in (("A", "doc_a", 0), ("B", "doc_b", 1)):
+            retriever = OwnerScopedRetriever(registry_path=roster, index_dir=index_dir,
+                video_root=tmp_path, user_id=owner, query_vector=fixture.embed_query,
+                expected_embedding_identity=identity, lc_loader=lambda path: vs)
+            result = retriever.retrieve_faiss_only("alpha", selected_sources=[stem], top_k=5)
+            assert [(c.chunk_id, c.text) for c in result] == [(expected_id, texts[expected_id])]
+        assert store.index_identity() == identity
+
+    assert_retrieval_contract()
+    store.rebuild_lc_index_from_meta(store.load_meta())
+    assert_retrieval_contract()
+    # The public recompute wrapper must retain the same mapping too.
+    store.rebuild_chunk_index()
+    assert_retrieval_contract()

@@ -35,7 +35,7 @@ không thuộc tầng RAG. Cần Anh xác nhận nếu muốn mang cả những 
 | Lát | Nội dung | Trạng thái |
 |---|---|---|
 | 1 | `evaluation/` phần lá: metrics, publication, status, aggregate, judge, quality_metrics, f1_at_k, benchmark_readiness, metrics_v2_reference, `scripts/tinh_lai_aggregate.py` + 5 file test | xong, 63 test qua |
-| 2 | `shared/` phần lá: log_privacy, device, text_norm, source_id, interfaces rag/retriever/errors, e2e_guard, migration_guard | chưa |
+| 2 | `shared/` phần lá: log_privacy, device, text_norm, interfaces rag/retriever/errors, bản sửa đường dẫn Windows trong source_id (giữ ghi chú video) + 2 file test | xong, 34 test qua |
 | 3 | `domains/retrieval`: hybrid, rerank, nli, grading, citation, query_rewrite, scoped_faiss, adaptive_profile | chưa |
 | 4 | `domains/vectorstore` + `chunk_text_store` giữ tầng video; adapter phạm vi thay Postgres | chưa |
 | 5 | `graphs`: evidence_gate, evidence_parity, rag_adapters, hitl, local_trace, state, query_graph | chưa |
@@ -43,3 +43,9 @@ không thuộc tầng RAG. Cần Anh xác nhận nếu muốn mang cả những 
 | 7 | `evaluation` dataset/runner + corpus v2; chạy đo baseline và bản đã mang sang | chưa |
 
 Mỗi lát: chạy test StudyMap tương ứng, và test cũ của HTMemvid không được vỡ.
+
+Ghi chú lát 2: chưa mang `shared/interfaces/object_storage.py` (kho object của StudyMap) và
+`migration_guard`/`e2e_guard` (gắn với Postgres); xét lại ở lát 6 nếu `llm_factory` cần.
+
+Từ lát 3 trở đi cần cài đủ `BE/requirements.txt` (faiss, langchain, torch CPU,
+sentence-transformers…) trên máy thử để chạy test.

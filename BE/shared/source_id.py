@@ -50,9 +50,11 @@ def canonical_source_stem(name: str) -> str:
     s = (name or "").strip()
     if not s:
         return ""
-    # 1) basename
+    # 1) basename — tách thủ công, KHÔNG dùng `os.path.basename`: trên Linux nó không
+    #    coi '\' là dấu phân cách, nên đường dẫn Windows đi nguyên vào bước sanitize
+    #    (bản sửa mang từ StudyMap integ/modular-rag @ d8b3e0d2).
     if "/" in s or "\\" in s:
-        s = os.path.basename(s)
+        s = re.split(r"[\\/]", s)[-1]
     # 2) NFC (ổn định, giữ dấu)
     s = unicodedata.normalize("NFC", s)
     # 3) chỉ bỏ '.mp4' khi là container ta tạo (có timestamp) — giữ '.mp4' của

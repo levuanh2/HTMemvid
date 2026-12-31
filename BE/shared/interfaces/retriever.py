@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional, Protocol, runtime_checkable
 
+from shared.interfaces.rag import PublicRegistryScope
+
 
 @dataclass(frozen=True)
 class RetrievedChunk:
@@ -31,4 +33,26 @@ class Retriever(Protocol):
         top_k: int = 6,
     ) -> List[RetrievedChunk]:
         """Trả về danh sách chunk liên quan nhất (đã merge RRF)."""
+        ...
+
+
+@dataclass(frozen=True)
+class PublicRetrievedChunk:
+    """S5-only contract for the future isolated public store, not an authorization grant.
+
+    Identity fields must originate in that store, never be synthesized from a stem.
+    The query graph validates every result against the registry scope before consuming it.
+    """
+    chunk_id: int
+    text: str
+    video_stem: str
+    document_id: str
+    visibility_revision: int
+    public_generation: int
+
+
+class PublicRetriever(Protocol):
+    def __call__(self, query: str, *, scope: PublicRegistryScope, top_k: int,
+                 category: Optional[str] = None, language: Optional[str] = None
+                 ) -> List[PublicRetrievedChunk]:
         ...

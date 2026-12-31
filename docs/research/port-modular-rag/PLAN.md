@@ -38,7 +38,7 @@ không thuộc tầng RAG. Cần Anh xác nhận nếu muốn mang cả những 
 | 2 | `shared/` phần lá: log_privacy, device, text_norm, interfaces rag/retriever/errors, bản sửa đường dẫn Windows trong source_id (giữ ghi chú video) + 2 file test | xong, 34 test qua |
 | 3 | `domains/retrieval`: hybrid, rerank, nli, grading, citation, query_rewrite, scoped_faiss, adaptive_profile | chưa |
 | 4 | `domains/vectorstore` + `chunk_text_store` giữ tầng video; adapter phạm vi thay Postgres | chưa |
-| 5 | `graphs`: evidence_gate, evidence_parity, rag_adapters, hitl, local_trace, state, query_graph | chưa |
+| 5 | `graphs`: evidence_gate, evidence_parity, rag_adapters, hitl, local_trace, state, query_graph | đang làm: 4 module lá (evidence_gate, rag_adapters, hitl, local_trace) đã vào; test của chúng cần evidence_parity + query_graph nên vào cùng phần còn lại |
 | 6 | cấu hình + nối `main.py` cho `/query`; `llm_factory` + `llm_cache` | chưa |
 | 7 | `evaluation` dataset/runner + corpus v2; chạy đo baseline và bản đã mang sang | chưa |
 
@@ -47,5 +47,8 @@ Mỗi lát: chạy test StudyMap tương ứng, và test cũ của HTMemvid khô
 Ghi chú lát 2: chưa mang `shared/interfaces/object_storage.py` (kho object của StudyMap) và
 `migration_guard`/`e2e_guard` (gắn với Postgres); xét lại ở lát 6 nếu `llm_factory` cần.
 
-Từ lát 3 trở đi cần cài đủ `BE/requirements.txt` (faiss, langchain, torch CPU,
-sentence-transformers…) trên máy thử để chạy test.
+Môi trường test: Python 3.11 (như CI), `pip install -r BE/requirements.txt`, rồi ghim
+`transformers==5.18.0` (như StudyMap) vì bản mới hơn lỗi import với `torch==2.5.1+cpu`.
+Chạy `python scripts/build_proto.py` trước khi chạy test gRPC. Trên `main`: 644 test qua,
+2 hỏng sẵn (`test_source_id::test_path_and_backslash_stripped`, được lát 2 sửa, và
+`test_summary_ownership::test_owner_generate_cache_hit`).

@@ -2,7 +2,7 @@ import json
 import os
 import re
 import unicodedata
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -10,8 +10,10 @@ from typing import List, Dict, Any, Optional, Tuple
 import faiss
 import numpy as np
 from app.clients.llm_factory import ask_ai, get_embedding_model
-from app.domains.vectorstore.store import MODEL_NAME
+from app.domains.vectorstore.store import MODEL_NAME, embedding_identity
 from app.domains.vectorstore.embedding_utils import normalize_embeddings_array, safe_stack_vectors
+from app.domains.vectorstore.allowlist import AllowlistError
+from app.domains.vectorstore.owner_index import read_owner_index, read_owned_texts
 from shared.source_id import canonical_source_stem
 try:
     from shared.env_loader import load_project_env
@@ -733,7 +735,7 @@ def _load_memory_index():
 # Query routing: classify query type
 # =========================
 
-def _classify_query_type(query: str) -> str:
+def _classify_query_type(query: str, *, legacy: bool = False) -> str:
     """
     Phân loại query_type chỉ bằng heuristic / regex (~1ms). Không gọi LLM.
     Trả về một trong:
@@ -768,7 +770,11 @@ def _classify_query_type(query: str) -> str:
     compare_kw = ["so sánh", "khác nhau", "compare", "versus", "đối chiếu", "khác biệt"]
     why_kw = ["tại sao", "vì sao", "why ", "why?", "lý do", "nguyên nhân", "explain why"]
 
-    if any(kw in q_lower for kw in overview_kw):
+    _task_kw = detail_kw + locate_kw + how_kw + compare_kw + why_kw
+    if (not legacy and re.search(r"nói về (gì|cái gì|điều gì|vấn đề gì|chủ đề gì)", q_lower)
+            and not any(kw in q_lower for kw in _task_kw)):
+        out = "overview"
+    elif any(kw in q_lower for kw in overview_kw):
         out = "overview"
     elif any(kw in q_lower for kw in main_kw):
         out = "main_points"
@@ -900,6 +906,253 @@ def generate_notebooklm_style_answer(question: str, human_context: str, intent_t
     return ask_ai(user_prompt, system_prompt=system_prompt, model=SLM_MODEL, feature="answer")
 
 
+_UNCALIBRATED_MEMORY_TYPES = frozenset({"overview", "main_points"})
+
+def _identity_label() -> str:
+    identity = embedding_identity()
+    parts = [identity.get(k) for k in
+             ("embedding_provider", "embedding_model_name", "embedding_strategy")]
+    return "/".join(parts) if all(parts) else ""
+
+
+# Câu tóm tắt chỉ an toàn cho cây khi nó hỏi về CHÍNH tài liệu đang chọn. "Tóm tắt thủ
+# đô của Pháp" cũng là overview, nhưng hỏi về một chủ đề: FAISS vẫn trả node gần nhất
+# của tài liệu Python và cây sẽ trả lời từ đó (review Codex P1).
+# Luật: MỌI từ trong câu phải thuộc từ vựng tóm tắt / chỉ tài liệu / đại từ chỉ định (hoặc
+# là số). Một từ chủ đề lạ ("NASA", "games", "vũ trụ") là đủ để đi hybrid. Không dùng
+# "có từ chỉ tài liệu ở đâu đó": "chương" khớp "chương trình vũ trụ", "video" khớp
+# "video games" (review Codex delta P1).
+# ponytail: danh sách từ cố định; thay bằng phân loại có hiệu chỉnh khi có tập dev gán nhãn.
+_SUMMARY_VOCAB = frozenset("""
+tóm tắt tổng quan khái quát giới thiệu nội dung chính ý điểm các những cho tôi mình giúp
+hãy xin là gì về của được không ơi nào nêu liệt kê nói cái điều vấn đề chủ
+ngắn gọn súc tích bằng trong theo dạng câu đoạn dòng gạch đầu vài một hai ba bốn năm
+summary summarize overview main points the of please what is about in short brief
+""".split())
+_DOC_NOUNS = frozenset("""
+tài liệu file tệp văn bản bài giảng học viết video giáo trình slide chương phần mục pdf
+nguồn document doc lecture text source
+""".split())
+# Từ chỉ định: "tài liệu NÀY", "nguồn ĐÃ CHỌN", "NÓ". Thiếu nó thì danh từ tài liệu có thể là
+# chủ đề ("Tóm tắt video về giáo trình", review Codex delta 2 P2).
+_DEICTICS = frozenset("này đó đây trên nó đã chọn đang this it selected above".split())
+
+
+def _is_document_scoped(query: str) -> bool:
+    """True khi câu tóm tắt chỉ nhắm vào tài liệu đang chọn.
+
+    Mọi từ phải là từ tóm tắt/định dạng, danh từ tài liệu, từ chỉ định hoặc số. Nếu có
+    danh từ tài liệu thì phải có từ chỉ định. "Tóm tắt", "Tóm tắt PDF này ngắn gọn" đi cây;
+    "Tóm tắt chương trình vũ trụ", "Tóm tắt video về giáo trình" đi hybrid.
+    ponytail: luật từ vựng cố định, chỉ là cổng tạm khi CHƯA có ngưỡng đã hiệu chỉnh.
+    Sai về phía hybrid là an toàn (thêm 1 lần rerank); sai về phía cây vẫn nằm trong nguồn
+    được chọn. Thay bằng MEMORY_TREE_MIN_SIMILARITY đã hiệu chỉnh (Round 3)."""
+    words = re.findall(r"\w+", (query or "").lower())
+    if not words:
+        return False
+    if not all(w in _SUMMARY_VOCAB or w in _DOC_NOUNS or w in _DEICTICS or w.isdigit() for w in words):
+        return False
+    nouns = [i for i, w in enumerate(words) if w in _DOC_NOUNS]
+    if not nouns or any(w in _DEICTICS for w in words):
+        return True
+    # "ý chính CỦA tài liệu": sở hữu, chỉ tài liệu đang chọn. "video VỀ giáo trình": chủ đề.
+    first = nouns[0]
+    return first > 0 and words[first - 1] == "của" and "về" not in words[first:]
+
+
+def memory_route_decision(query_type: str, best_similarity: float, query: str = "") -> Tuple[str, str]:
+    """("memory" | "hybrid", lý do). Không gọi mạng.
+
+    - `MEMORY_TREE_ROUTE_POLICY=legacy`: hành vi cũ (mọi node tìm được đều trả lời) —
+      công tắc rollback, không phải chế độ khuyến nghị.
+    - Có ngưỡng ĐÃ HIỆU CHỈNH: `MEMORY_TREE_MIN_SIMILARITY` + `MEMORY_TREE_THRESHOLD_IDENTITY`
+      khớp danh tính embedding hiện tại (ngưỡng đo trên không gian vector này, không mang
+      sang không gian khác).
+    - Chưa hiệu chỉnh: bảo thủ — chỉ overview/main_points đi Memory Tree.
+    """
+    policy = (os.getenv("MEMORY_TREE_ROUTE_POLICY") or "").strip().lower()
+    if policy == "legacy":
+        return "memory", "legacy_policy"
+    raw = (os.getenv("MEMORY_TREE_MIN_SIMILARITY") or "").strip()
+    bound = (os.getenv("MEMORY_TREE_THRESHOLD_IDENTITY") or "").strip()
+    if raw and bound:
+        try:
+            thr = float(raw)
+        except ValueError:
+            thr = None
+        if thr is not None and 0 <= thr <= 1 and bound == _identity_label():
+            if best_similarity >= thr:
+                return "memory", "calibrated_above_threshold"
+            return "hybrid", "calibrated_below_threshold"
+    if query_type in _UNCALIBRATED_MEMORY_TYPES and _is_document_scoped(query):
+        return "memory", "uncalibrated_summary_question"
+    return "hybrid", "uncalibrated_conservative"
+
+
+def _memory_snapshot(retriever, selected_sources):
+    """Only the request's trusted OwnerScopedRetriever supplies identity and paths."""
+    grant = getattr(retriever, "expected_grant", None)
+    if not grant or not grant.documents or grant.user_id != retriever.user_id:
+        return None
+    if selected_sources is not None and not selected_sources:
+        return None
+    snapshot = read_owner_index(
+        registry_path=retriever.registry_path, index_dir=retriever.index_dir,
+        video_root=retriever.video_root, user_id=retriever.user_id,
+        requested_sources=grant.stems if selected_sources is None else selected_sources,
+    )
+    if (snapshot.grant.registry_sha256 != grant.registry_sha256
+            or snapshot.grant.documents != grant.documents):
+        return None
+    return snapshot
+
+
+def _rank_memory(q, query_type, top_k, snapshot):
+    strategy_top_k = top_k
+    preferred_node_type: Optional[str] = None
+    if query_type == "overview":
+        preferred_node_type = "document"
+        strategy_top_k = min(top_k, 3)
+    elif query_type == "main_points":
+        strategy_top_k = top_k + 2
+    elif query_type == "detail":
+        preferred_node_type = "section"
+        strategy_top_k = top_k + 3
+    elif query_type == "fact":
+        preferred_node_type = "section"
+    elif query_type == "how":
+        preferred_node_type = "section"
+        strategy_top_k = top_k + 2
+    elif query_type == "compare":
+        preferred_node_type = "section"
+        strategy_top_k = top_k + 3
+
+    idx, meta = _load_memory_index()
+    if idx is None or meta is None:
+        return None
+    nodes_meta = meta.get("nodes") or []
+    if not nodes_meta:
+        return None
+
+    if idx.ntotal != len(nodes_meta) or meta.get("embedding_model_name") != _get_current_model_name():
+        return None
+    stems = snapshot.grant.stems
+    eligible = [i for i, row in enumerate(nodes_meta) if row.get("source_stem") in stems]
+    preferred = [i for i in eligible if nodes_meta[i].get("type") == preferred_node_type]
+    allowed = set(preferred or eligible)
+    if not allowed:
+        return None
+
+    # Exact L2 ranking. Search all positions so unrelated owners cannot crowd out hits.
+    vector = _require_mem_model().encode([q], convert_to_numpy=True).astype("float32")
+    if vector.shape != (1, idx.d) or not np.isfinite(vector).all():
+        return None
+    distances, positions = idx.search(vector, len(nodes_meta))
+    nodes = {}
+    for tree in _load_memory_trees():
+        stem = tree.get("source_stem")
+        if stem not in stems:
+            continue
+        for node in tree.get("nodes", []):
+            key = (stem, tree.get("tree_id"), node.get("memory_id"), node.get("type"))
+            if key in nodes:
+                return None
+            nodes[key] = node
+
+    chunks = {str(row.chunk_id): row for row in snapshot.chunks}
+    evidence = {}
+    top_nodes = []
+    for distance, pos in zip(distances[0], positions[0]):
+        if pos not in allowed or not np.isfinite(distance) or distance < 0:
+            continue
+        row = nodes_meta[pos]
+        stem = row["source_stem"]
+        key = (stem, row.get("tree_id"), row.get("memory_id"), row.get("type"))
+        node = nodes.get(key)
+        if not node or not key[1] or not key[2]:
+            continue
+        refs = node.get("chunk_refs")
+        if not isinstance(refs, list):
+            continue
+        before = len(evidence)
+        for ref in refs:
+            cid = str(ref)
+            chunk = chunks.get(cid)
+            if chunk and chunk.source_stem == stem:
+                evidence[cid] = {"chunk_id": cid, "source_stem": stem, "source_id": chunk.source_id}
+            if len(evidence) == 5:
+                break
+        if len(evidence) == before:
+            continue
+        # Legacy summaries/titles have no source-ID binding. Never send them to generation.
+        top_nodes.append({"memory_id": key[2], "type": key[3], "source_stem": stem,
+                          "score": 1.0 / (1.0 + float(distance))})
+        if len(top_nodes) >= strategy_top_k or len(evidence) == 5:
+            break
+    if not evidence:
+        return None
+    best = top_nodes[0]["score"]
+    route, reason = memory_route_decision(query_type, best, q)
+    snapshot.assert_current()
+    return {
+        "query_type": query_type, "top_nodes": top_nodes, "primary_intent": None,
+        "evidence_chunks": list(evidence.values()), "evidence_chunk_ids": list(evidence),
+        "best_similarity": best, "route": route, "route_reason": reason,
+        "registry_revision": snapshot.grant.registry_sha256,
+        "index_revision": snapshot.metadata_sha256,
+    }
+
+
+def find_memory_candidates(query, selected_sources=None, top_k=5, *, retriever=None, cancel_cb=None):
+    """Search only. Pass a request-bound retriever with authorize_sources' expected_grant."""
+    q = (query or "").strip()
+    if not q or type(top_k) is not int or top_k <= 0 or (cancel_cb and cancel_cb()):
+        return None
+    kind = _classify_query_type(q)
+    if kind == "locate":
+        return None
+    try:
+        snapshot = _memory_snapshot(retriever, selected_sources)
+        if not snapshot or not snapshot.chunks:
+            return None
+        result = _rank_memory(q, kind, top_k, snapshot)
+        return None if cancel_cb and cancel_cb() else result
+    except (AllowlistError, OSError):
+        return None
+
+
+def answer_from_memory_candidates(query, cand, *, retriever=None, top_k=5, cancel_cb=None):
+    """Revalidate against request scope and current ranking. Never trust candidate content."""
+    if not isinstance(cand, dict) or cand.get("route") != "memory":
+        return None
+    fresh = find_memory_candidates(query, top_k=top_k, retriever=retriever, cancel_cb=cancel_cb)
+    if not fresh or fresh != cand:
+        return None
+    try:
+        snapshot = _memory_snapshot(retriever, None)
+        if not snapshot or snapshot.metadata_sha256 != fresh["index_revision"]:
+            return None
+        rows = {str(row.chunk_id): row for row in snapshot.chunks}
+        selected = tuple(rows[cid] for cid in fresh["evidence_chunk_ids"])
+        texts = read_owned_texts(replace(snapshot, chunks=selected), decode_frame=retriever.decode_frame)
+        evidence = [{"chunk_id": str(row.chunk_id), "stem": row.source_stem,
+                     "text": texts[row.chunk_id].strip()[:400]} for row in selected]
+        context = "Trích đoạn liên quan:\n- " + "\n- ".join(e["text"] for e in evidence)
+        snapshot.assert_current()
+        if cancel_cb and cancel_cb():
+            return None
+        answer = generate_notebooklm_style_answer(query, context)
+        snapshot.assert_current()
+        if not answer or (cancel_cb and cancel_cb()):
+            return None
+    except (AllowlistError, OSError):
+        return None
+    return {"answer": answer, "memory_nodes": fresh["top_nodes"], "evidence": evidence,
+            "evidence_chunk_ids": fresh["evidence_chunk_ids"], "query_type": fresh["query_type"],
+            "route_reason": fresh["route_reason"]}
+
+
+# Existing one-shot path for legacy graph callers only.
 def query_with_memory_tree(query: str, selected_sources: Optional[List[str]] = None, top_k: int = 5) -> Optional[Dict[str, Any]]:
     """
     Query theo pipeline với query routing:
@@ -925,7 +1178,7 @@ def query_with_memory_tree(query: str, selected_sources: Optional[List[str]] = N
         return None
 
     # Bước 1: Phân loại query_type
-    query_type = _classify_query_type(q)
+    query_type = _classify_query_type(q, legacy=True)
     print(f"🔍 Query type: {query_type}")
 
     # Bước 2: Routing strategy

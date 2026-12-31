@@ -1,5 +1,11 @@
 # Known Issues
 
+## (31-12-2026) Vectorstore sai chiều hoặc backend không được ghi đè khi append
+
+- Root cause: `_load_index` từng xoá index khác dimension/hỏng rồi tạo mới, hoặc đổi positional index sang IDMap theo arange dù metadata chưa chứng minh ánh xạ. LC load trả None có thể dẫn tạo mới đè file cũ.
+- Prevention: từ chối index hiện có không đọc được/sai chiều/thiếu ID map, không tự xoá; không fallback LC qua legacy khi lỗi danh tính. Chỉ rebuild vào đích mới, validate ID, metadata, bytes video và manifest, chờ quyết định tích hợp độc lập. Test `test_mismatched_append_refuses_without_overwriting_existing_index` xác minh bytes cũ không đổi.
+- HTMemvid owner-only research adapter không dùng SQLite row trùng chunk_id làm proof: kiểm digest trong metadata hoặc fallback inline/QR đã ràng buộc source id. Legacy route chưa được thay đổi; không tuyên bố production an toàn.
+
 ## (ĐÃ SỬA 2026-07-17) Huỷ tóm tắt kẹt "Đang huỷ… (36%)" mãi — cancel job không còn executor + FE poller không biết "interrupted"
 
 - **Triệu chứng:** Đang tạo tóm tắt, bấm Huỷ → chip kẹt "Đang huỷ… (36%)" vĩnh viễn, %

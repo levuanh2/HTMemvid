@@ -98,6 +98,33 @@ class FakeRedis:
     def mget(self, names):
         return [self.get(name) for name in names]
 
+    # epoch hash (PR-R3-07): HSETNX / HMGET / HINCRBY
+    def _hash(self, name):
+        self._purge_if_expired(name)
+        cur = self._values.get(name)
+        if not isinstance(cur, dict):
+            cur = {}
+            self._values[name] = cur
+        return cur
+
+    def hsetnx(self, name, key, value):
+        h = self._hash(name)
+        if key in h:
+            return 0
+        h[key] = str(value)
+        return 1
+
+    def hmget(self, name, keys, *args):
+        self._purge_if_expired(name)
+        cur = self._values.get(name)
+        names = list(keys) + list(args)
+        return [cur.get(k) if isinstance(cur, dict) else None for k in names]
+
+    def hincrby(self, name, key, amount=1):
+        h = self._hash(name)
+        h[key] = str(int(h.get(key) or 0) + int(amount))
+        return int(h[key])
+
     def scan_iter(self, match=None):
         pattern = match or "*"
         for name in list(self._values):
@@ -842,3 +869,65 @@ def test_stats_returns_counters_and_config_echo(monkeypatch):
     assert out["cache_namespace"] == "ns-test"
     assert out["cache_env"] == "ci"
     assert out["semantic_cache_threshold"] == 0.91
+
+
+@pytest.mark.parametrize(
+    ("question", "sim", "metric"),
+    [
+        ("nội dung tài liệu là gì", 1.0, "hits_exact"),
+        ("noi dung tai lieu la gi", 1.0, "hits_exact_nodia"),
+        ("tài liệu có nội dung gì", 0.9, "hits_semantic"),
+        ("tài liệu có nội dung gì", 0.83, "hits_semantic_judged"),
+    ],
+)
+@pytest.mark.parametrize("snapshot_state", ["fresh", "changed", "unavailable"])
+def test_answer_candidate_requires_snapshot_confirmation(monkeypatch, question, sim, metric, snapshot_state):
+    """The cache API returns synthetic bytes only after confirming its snapshot."""
+    redis, cache = _load_cache_modules(monkeypatch, SEMANTIC_CACHE_JUDGE_ENABLED="1")
+    redis.reset_for_tests(FakeRedis())
+    _patch_index(monkeypatch, cache, "idx-v1")
+    stored = "nội dung tài liệu là gì"
+    _patch_vectors(
+        monkeypatch,
+        cache,
+        {
+            stored: _emb([1.0, 0.0]),
+            question: _emb([sim, (1 - sim**2) ** 0.5]),
+        },
+    )
+    monkeypatch.setattr(cache, "judge_reuse", lambda *_: True)
+    value = _value("synthetic cached answer")
+    cache.semantic_store(_make_cache_key(stored, ["sample-doc"]), value)
+    token = cache.read_epoch()
+    assert token is not None
+    final = {"fresh": token, "changed": f"{token}-next", "unavailable": None}[snapshot_state]
+    available = final == token
+    snapshots = iter((token, final))
+    monkeypatch.setattr(cache, "read_epoch", lambda _: next(snapshots))
+
+    result = cache.semantic_lookup(_make_cache_key(question, ["sample-doc"]))
+    assert result == (value if available else None)
+    assert cache.METRICS[metric] == int(available)
+    assert cache.METRICS["stale_key_lookups"] == int(not available)
+
+
+@pytest.mark.parametrize("snapshot_state", ["fresh", "changed", "unavailable"])
+def test_retrieval_candidate_requires_snapshot_confirmation(monkeypatch, snapshot_state):
+    from app.domains.retrieval.hybrid import RetrievedChunk
+
+    redis, cache = _load_cache_modules(monkeypatch)
+    redis.reset_for_tests(FakeRedis())
+    _patch_index(monkeypatch, cache, "idx-v1")
+    args = ("synthetic query", ["sample-doc"], 3, None, None)
+    expected = [RetrievedChunk(chunk_id=1, text="synthetic chunk", video_stem="sample-doc")]
+    cache.retrieval_put(*args, expected)
+    token = cache.data_version()
+    assert token is not None
+    final = {"fresh": token, "changed": f"{token}-next", "unavailable": None}[snapshot_state]
+    available = final == token
+    snapshots = iter((token, final))
+    monkeypatch.setattr(cache, "data_version", lambda _: next(snapshots))
+
+    assert cache.retrieval_get(*args, version=token) == (expected if available else None)
+    assert cache.METRICS["ret_hits"] == int(available)
+    assert cache.METRICS["ret_stale_lookups"] == int(not available)

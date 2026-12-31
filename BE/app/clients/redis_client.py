@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Any, Optional
 
+from app.log_privacy import exception_kind
+
 try:
     from shared.env_loader import load_project_env
     load_project_env(override=False)
@@ -64,11 +66,12 @@ def get_redis() -> Optional[Any]:
             )
             c.ping()
             _client = c
-            logger.info("[cache] Redis connected: %s", os.environ["REDIS_URL"])
+            logger.info("[cache] event=redis_connected")
         except Exception as e:
             _unavailable_until = time.time() + _UNAVAILABLE_RETRY_SEC
             if not _warned_once:
-                logger.warning("[cache] Redis unavailable, cache disabled (fail-open): %s", e)
+                logger.warning("[cache] event=redis_unavailable cache=disabled error_class=%s",
+                               exception_kind(e))
                 _warned_once = True
         return _client
 

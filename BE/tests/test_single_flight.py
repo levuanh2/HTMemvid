@@ -55,6 +55,23 @@ class FakeRedis:
     def exists(self, k):
         return 1 if k in self.store else 0
 
+    # epoch hash (PR-R3-07): HSETNX / HMGET / HINCRBY
+    def hsetnx(self, k, field, v):
+        h = self.store.setdefault(k, {})
+        if field in h:
+            return 0
+        h[field] = str(v)
+        return 1
+
+    def hmget(self, k, fields, *more):
+        h = self.store.get(k) or {}
+        return [h.get(f) for f in list(fields) + list(more)]
+
+    def hincrby(self, k, field, amount=1):
+        h = self.store.setdefault(k, {})
+        h[field] = str(int(h.get(field) or 0) + int(amount))
+        return int(h[field])
+
     def eval(self, lua, numkeys, key, arg):
         if self.store.get(key) == arg:
             self.store.pop(key, None)

@@ -43,7 +43,15 @@
   nằm inline, đếm ở `num_pointers_refused`). `rebuild_exact` chỉ đúng với fmt=2, không vì khớp dòng cũ.
 - **Regression:** `tests/test_qr_rebuild_integrity.py` (14 test + 1 test chunker, QR thật + MP4 thật) và 5 test mới trong
   `tests/test_mindmap_input_collector.py`; cả 12 hỏng trên 9886d12.
-- **Lần 5 (gộp thử dòng QR vào nhánh port `claude/nckh-port-s5-s6`, chỉ trên máy):** hai lỗi chỉ
+- **Lần 5 (Personal Dot, QR-PD-010):** dựng lại mặc định làm MẤT HẲN một tài liệu đã sẵn sàng
+  nhưng không có bản QR (`qr_recovery=false`, chỉ có text inline/sqlite) mà vẫn báo `ok`: rebuild
+  chỉ quét video, nên nguồn không có video không bao giờ được đếm. Giờ trước khi đổi bất cứ gì,
+  rebuild lập danh sách nguồn phải có (dòng index hiện tại + registry `index_ready`/`ready`) và từ
+  chối nếu có nguồn không video nào che (`missing_sources`, đếm trong /rebuild-status).
+  `allow_partial` không đủ; bỏ nguồn cần `allow_missing_sources=True` và ra `partial`. Khi từ chối
+  trước lúc đổi, không chép bản backup cũ đè lên (trước đây có thể). Giới hạn: sau khi đã bắt đầu
+  ghi thì khôi phục vẫn chỉ là best-effort cho FAISS+JSON, chưa gồm chunks.sqlite.
+- **Lần 6 (gộp thử dòng QR vào nhánh port `claude/nckh-port-s5-s6`, chỉ trên máy):** hai lỗi chỉ
   lộ ra khi ghép. (a) `/rebuild-index` hỏng hẳn với cấu hình mặc định (`USE_LC_VECTOR_STORE=1`):
   rebuild chỉ xoá `index.faiss`, để lại `index.pkl`; append LC của port thì từ chối cặp file lệch
   (`existing_lc_index_unreadable`), còn code cũ lặng lẽ tạo store mới. Giờ rebuild sao lưu, xoá và

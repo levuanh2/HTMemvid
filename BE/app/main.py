@@ -1104,6 +1104,20 @@ def rebuild_index_from_video():
     return jsonify({"status": "started", "job_id": job_id}), 202
 
 
+_REBUILD_REPORT_KEYS = ("num_complete", "num_unverified", "num_incomplete", "num_missing_frames")
+
+
+def _rebuild_report(src: Optional[Dict[str, Any]], *, status: str) -> Dict[str, Any]:
+    """Aggregate rebuild completeness only: counts, never texts, parent ids or paths.
+    A count the rebuild did not report is None (unknown), not 0."""
+    src = src or {}
+    out: Dict[str, Any] = {"status": status}
+    for k in _REBUILD_REPORT_KEYS:
+        v = src.get(k)
+        out[k] = int(v) if isinstance(v, int) else None
+    return out
+
+
 def run_rebuild_index_job(job_id: str) -> None:
     """Rebuild FAISS index from QR videos. Runs in a daemon thread (QUEUE_ENABLED=false)
     OR an RQ worker process (QUEUE_ENABLED=true) — identical behaviour, no Flask request
@@ -1124,11 +1138,13 @@ def run_rebuild_index_job(job_id: str) -> None:
             if job_id in jobs:
                 jobs[job_id].update(kw)
 
+    # QR-PD-007: counts observed while the job runs survive the final write, and the
+    # rebuild's completeness report is stored under one "rebuild" key on success AND on
+    # refusal, so /rebuild-status can return it from the store and the in-mem fallback.
+    _counts = {"num_videos": 0, "num_chunks": 0}
     try:
         _set_dict(status="running", progress=0)
         _set_store(status="running", progress=0, current_node="Rebuild")
-
-        _counts = {"num_videos": 0, "num_chunks": 0}
 
         def progress_cb(progress: int, extra: Optional[Dict[str, Any]] = None) -> None:
             upd: Dict[str, Any] = {"progress": progress}
@@ -1144,13 +1160,18 @@ def run_rebuild_index_job(job_id: str) -> None:
         result = rebuild_faiss_index_from_videos(progress_cb=progress_cb)
         num_chunks = int(result.get("num_chunks") or 0)
         num_videos = int(result.get("num_videos") or _counts["num_videos"] or 0)
-        _set_dict(status="done", progress=100, num_chunks=num_chunks, num_videos=num_videos)
+        report = _rebuild_report(result, status=result.get("status") or "ok")
+        _set_dict(status="done", progress=100, num_chunks=num_chunks, num_videos=num_videos,
+                  rebuild=report)
         _set_store(status="done", progress=100,
-                   result={"num_chunks": num_chunks, "num_videos": num_videos})
+                   result={"num_chunks": num_chunks, "num_videos": num_videos, "rebuild": report})
         print(f"rebuild_job_done job_id={job_id} num_videos={num_videos} num_chunks={num_chunks}", flush=True)
     except Exception as exc:
-        _set_dict(status="error", error=str(exc))
-        _set_store(status="error", error_text=_job_error_text(exc))
+        raw = getattr(exc, "report", None)
+        report = _rebuild_report(raw, status="refused") if isinstance(raw, dict) else None
+        _set_dict(status="error", error=str(exc), **_counts, rebuild=report)
+        _set_store(status="error", error_text=_job_error_text(exc),
+                   result={**_counts, "rebuild": report})
         print(f"rebuild_job_failed job_id={job_id} err={str(exc)[:80]}", flush=True)
     finally:
         try:
@@ -1186,6 +1207,8 @@ def rebuild_status(job_id: str):
                 "num_chunks": res.get("num_chunks") or 0,
                 "num_videos": res.get("num_videos") or 0,
                 "error": j.get("error"),
+                # QR-PD-007: completeness counts (None until the rebuild reports them).
+                "rebuild": res.get("rebuild") if isinstance(res.get("rebuild"), dict) else None,
             }), 200
     with jobs_lock:
         job = jobs.get(job_id)
@@ -1198,6 +1221,7 @@ def rebuild_status(job_id: str):
             "num_chunks": job.get("num_chunks"),
             "num_videos": job.get("num_videos"),
             "error": job.get("error"),
+            "rebuild": job.get("rebuild") if isinstance(job.get("rebuild"), dict) else None,
         }), 200
 
 
@@ -3087,14 +3111,21 @@ def delete_source():
         invalidate_query_caches("delete_source")
 
         # Xóa file video vật lý CHÍNH XÁC theo path đã lưu (KHÔNG glob).
+        exact_deleted = 0
         for stored in stored_names:
             for cand in {stored, os.path.join(VIDEOS_DIR, os.path.basename(stored or ''))}:
                 try:
                     pf = Path(cand)
                     if cand and pf.is_file():
                         pf.unlink()
+                        exact_deleted += 1
                 except Exception as e:
                     print("Could not delete video file:", cand, e)
+        # Index dựng lại bằng bản cũ của rebuild ghi `video` = tên tài liệu, không phải đường
+        # dẫn mp4 → không file nào khớp, video ở lại và lần dựng lại sau làm tài liệu đã xoá
+        # sống lại. Khi đó xoá theo canonical stem CHÍNH XÁC (cùng quy tắc DELETE /sources).
+        if not exact_deleted:
+            _delete_videos("", target_stem)
 
         # Dọn registry: bỏ entry cùng canonical stem (+ xóa file input gốc).
         try:

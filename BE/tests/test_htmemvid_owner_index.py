@@ -214,6 +214,11 @@ def test_read_only_override_preserves_qr_and_refuses_writes(corpus, monkeypatch)
             chunk_text_store.rebuild_from_videos()
         with pytest.raises(RuntimeError, match="read-only"):
             store.append_to_index(["x"], embeddings=np.ones((1,2)))
+        # Delete paths added with the QR review merge (delete-source, rebuild cleanup).
+        with pytest.raises(RuntimeError, match="read-only"):
+            chunk_text_store.delete_many([101])
+        with pytest.raises(RuntimeError, match="read-only"):
+            chunk_text_store.delete_except([])
     assert not (frozen / "chunks.sqlite").exists()
 
 

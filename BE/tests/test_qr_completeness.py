@@ -172,16 +172,54 @@ def test_legacy_dotted_total_is_unverified_and_needs_opt_in(env):
     assert captured["meta"][0]["rebuild_completeness"] == "unverified"
 
 
-def test_rebuild_job_keeps_refusal_report(env, monkeypatch):
-    """The job/API layer must surface the refusal and its counts, not a bare 'error'."""
+def test_repeated_legacy_frame_does_not_repeat_content(env):
+    """QR-PD-006: a frame repeated by transcoding must not change restored content."""
+    vdir, captured = env
+    healthy = [_legacy("5", 1, 2, "Phần một."), _legacy("5", 2, 2, "Phần hai.")]
+    _video_from_parts(vdir, healthy, name="healthy")
+    rb.rebuild_faiss_index_from_videos()
+    want = captured["chunks"]
+    for f in vdir.glob("*.mp4"):
+        f.unlink()
+    _video_from_parts(vdir, [healthy[0], healthy[0], healthy[1]], name="repeated")
+    res = rb.rebuild_faiss_index_from_videos()
+    assert res["status"] == "ok" and res["num_complete"] == 1
+    assert captured["chunks"] == want == ["Phần một.\n\nPhần hai."]
+
+
+def _status_after_job(client, env, payloads, *, fallback, monkeypatch, jid):
     import app.main as main
+    from app.domains.jobs import jobs_store as js
     vdir, _ = env
-    _video_from_parts(vdir, [_legacy("1", 1, 3, "Phần một."), _legacy("1", 3, 3, "Phần ba.")])
-    stored = {}
-    monkeypatch.setattr(main, "_jobs_update_job", lambda jid, **kw: stored.update(kw), raising=False)
-    monkeypatch.setitem(main.jobs, "jr", {}) if isinstance(getattr(main, "jobs", None), dict) else None
-    monkeypatch.setattr(main, "REBUILD_LOCK_PATH", env[0].parent / "rebuild.lock", raising=False)
-    main.run_rebuild_index_job("jr")
-    assert stored.get("status") == "error"
-    assert "incomplete video rebuild" in stored.get("error_text", "")
-    assert stored.get("result", {}).get("num_incomplete") == 1
+    _video_from_parts(vdir, payloads, name=jid)
+    monkeypatch.setattr(main, "_auth_protect_enabled", lambda: False)
+    monkeypatch.setattr(main, "REBUILD_LOCK_PATH", env[0].parent / f"{jid}.lock", raising=False)
+    with main.jobs_lock:
+        main.jobs[jid] = {"status": "pending", "progress": 0}
+    js.create_job(jid, job_type="rebuild", status="pending")
+    main.run_rebuild_index_job(jid)
+    if fallback:
+        monkeypatch.setattr(main, "_jobs_get_job", None)
+    r = client.get(f"/rebuild-status/{jid}")
+    assert r.status_code == 200
+    return r.get_json()
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["store", "in_memory"])
+def test_rebuild_status_returns_refusal_counts(client, env, monkeypatch, fallback):
+    """QR-PD-007: actual GET /rebuild-status, persisted store and in-memory fallback."""
+    body = _status_after_job(client, env, [_legacy("1", 1, 3, "Phần một."), _legacy("1", 3, 3, "Phần ba.")],
+                             fallback=fallback, monkeypatch=monkeypatch, jid=f"miss-{fallback}")
+    assert body["status"] == "error" and "incomplete video rebuild" in (body["error"] or "")
+    assert body["num_videos"] == 1
+    assert body["rebuild"] == {"status": "refused", "num_complete": 0, "num_unverified": 0,
+                               "num_incomplete": 1, "num_missing_frames": 0}
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["store", "in_memory"])
+def test_rebuild_status_returns_counts_for_healthy_rebuild(client, env, monkeypatch, fallback):
+    body = _status_after_job(client, env, [_legacy("2", 1, 2, "Một."), _legacy("2", 2, 2, "Hai.")],
+                             fallback=fallback, monkeypatch=monkeypatch, jid=f"ok-{fallback}")
+    assert body["status"] == "done" and body["num_videos"] == 1 and body["num_chunks"] == 1
+    assert body["rebuild"]["status"] == "ok" and body["rebuild"]["num_complete"] == 1
+    assert body["rebuild"]["num_incomplete"] == 0

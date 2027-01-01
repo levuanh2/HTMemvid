@@ -244,7 +244,19 @@ def rebuild_faiss_index_from_videos(
                     by_order.setdefault(int(m["order"]), t)
                 merged_text = "".join(by_order[i] for i in sorted(by_order))
             else:
-                texts = [t.strip() for _, t, _, _ in parts if t and str(t).strip()]
+                # QR-PD-006: a frame repeated by transcoding (same declared order, same
+                # verified text) must not repeat content. _check_parent already refused
+                # conflicting duplicates; for unverified legacy parts, dedupe on
+                # (order, text) so only exact repeats collapse.
+                texts: List[str] = []
+                seen_parts = set()
+                for _o, t, _v, m in parts:
+                    key = (str(m.get("order")), t)
+                    if key in seen_parts:
+                        continue
+                    seen_parts.add(key)
+                    if t and str(t).strip():
+                        texts.append(t.strip())
                 merged_text = "\n\n".join(texts).strip()
             if not merged_text.strip():
                 continue

@@ -20,7 +20,12 @@
   gốc (header cũ, phần 1/3 + 3/3) vẫn ra `status=ok`. Giờ mọi header có `total` nguyên đều được kiểm;
   header cũ có `total` dạng "3.2" hoặc thiếu là `unverified` và cũng phải bật `allow_partial` mới
   dựng. Job rebuild giữ số liệu (complete/unverified/incomplete/missing) ở cả kết quả lẫn lỗi.
-- **Regression:** `tests/test_qr_completeness.py` (15 test, frame QR thật + MP4 thật, gồm đúng
+- **Lần 3 (QR-PD-006/-007):** frame cũ bị lặp (cùng order, cùng nội dung) làm nội dung dựng lại bị
+  lặp → bỏ trùng theo (order, text), trùng khác nội dung vẫn bị từ chối. `/rebuild-status` trả thêm
+  `rebuild` (status, num_complete/unverified/incomplete/missing_frames; `None` là chưa biết) ở cả nhánh
+  đọc từ jobs.sqlite lẫn nhánh bộ nhớ; `num_videos` quan sát được không bị lần ghi lỗi cuối xoá mất.
+- **Regression:** `tests/test_qr_completeness.py` (20 test, gồm GET `/rebuild-status` thật cho cả hai
+  nhánh; trước đó 15 test, frame QR thật + MP4 thật, gồm đúng
   fixture gốc của Personal Dot; trên code cũ hỏng hết), `test_qr_video_roundtrip.py` giờ so khớp rebuild CHÍNH XÁC từng ký tự.
 - **Prevention:** mọi phép cắt nội dung trước khi mã hoá phải chứng minh ghép lại đúng input; mọi
   đường "phục hồi" phải tự kiểm được tính đủ (khai báo tổng trong dữ liệu), thiếu thì báo, không

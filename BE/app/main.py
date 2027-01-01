@@ -1813,6 +1813,12 @@ def _attach_evidence(payload: dict, out: dict, max_chunks: int = 12) -> None:
             payload["sources"] = seen
     chunks = out.get("retrieved_chunks")
     stems = out.get("retrieved_stems")
+    ids = out.get("retrieved_chunk_ids")
+    # S6B-PD-002: use the graph's structured IDs/stems when they are aligned with the
+    # chunks (Memory Tree excerpts and INCLUDE_CHUNK_SOURCE_TAGS=0 carry no text tag).
+    # Only when they are missing or not aligned does the text tag decide.
+    aligned = (isinstance(chunks, list) and isinstance(ids, list) and isinstance(stems, list)
+               and len(ids) == len(chunks) and len(stems) == len(chunks))
     if isinstance(chunks, list) and chunks and not payload.get("chunks"):
         ev: list[dict] = []
         for i, c in enumerate(chunks[:max_chunks]):
@@ -1820,9 +1826,18 @@ def _attach_evidence(payload: dict, out: dict, max_chunks: int = 12) -> None:
             stem, chunk_id = "", ""
             m = _CITE_PREFIX_RE.match(text)
             if m:
+                text = text[m.end():]
+            if aligned:
+                stem = str(stems[i] or "").strip()
+                chunk_id = str(ids[i]).strip() if ids[i] is not None else ""
+                if m and (m.group(1).strip() != stem or m.group(2) != chunk_id):
+                    # Tag and structured record disagree: publish no chunk ID rather
+                    # than a coordinate that may point at another passage.
+                    logging.getLogger(__name__).warning("evidence_id_mismatch index=%d", i)
+                    chunk_id = ""
+            elif m:
                 stem = m.group(1).strip()
                 chunk_id = m.group(2)
-                text = text[m.end():]
             elif isinstance(stems, list) and i < len(stems) and stems[i]:
                 stem = str(stems[i]).strip()
             snippet = text.strip().replace("\x00", "")

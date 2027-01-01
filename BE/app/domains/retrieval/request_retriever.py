@@ -68,13 +68,16 @@ class RequestRetrieverFactory:
             raise RequestScopeError(str(exc)) from exc
         if set(grant.stems) != set(scope.source_stems):
             raise RequestScopeError("scope_grant_changed")
-        if isinstance(route, Mapping):
-            # Exact membership taken by the route at request start: same user and the
-            # same (source_id, stem) documents. A source deleted, re-owned or replaced
-            # under the same stem since then is a refusal, not a silent re-grant.
-            want = tuple(tuple(d) for d in (route.get("documents") or []))
-            if route.get("user_id") != scope.user_id or want != grant.documents:
-                raise RequestScopeError("scope_grant_changed")
+        if not isinstance(route, Mapping):
+            # Personal Dot on d56c93f: no compatibility path. Only /query builds an
+            # owner scope, and it always pins the grant with it.
+            raise RequestScopeError("route_grant_missing")
+        # Exact membership taken by the route at request start: same user and the
+        # same (source_id, stem) documents. A source deleted, re-owned or replaced
+        # under the same stem since then is a refusal, not a silent re-grant.
+        want = tuple(tuple(d) for d in (route.get("documents") or []))
+        if route.get("user_id") != scope.user_id or want != grant.documents:
+            raise RequestScopeError("scope_grant_changed")
         r = self._owner_cls(registry_path=self.registry_path, index_dir=self.index_dir,
                             video_root=self.video_root, user_id=scope.user_id,
                             decode_frame=self.decode_frame, expected_grant=grant)

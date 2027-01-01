@@ -180,3 +180,66 @@ def test_gate_on_memory_cancel_has_no_generation_and_no_fallback(corpus, monkeyp
     tree.ask_ai.assert_not_called()
     assert legacy.retrieve.call_count == 0
     assert not (out.get("answer") or "").strip()
+
+
+# ---------- S6B-PD-002: structured citation IDs in the payload ----------
+
+def test_missing_route_grant_is_refused(rcorpus):
+    state = _pinned_state(rcorpus, "A", ["doc_a"])
+    state.pop("authorized_grant")
+    with pytest.raises(RequestScopeError, match="route_grant_missing"):
+        _rfactory(rcorpus).for_state(state, auth_required=True)
+
+
+def test_payload_chunks_keep_structured_ids_for_untagged_memory_excerpts():
+    import app.main as main
+    payload = {"answer": "a"}
+    main._attach_evidence(payload, {
+        "retrieved_chunks": ["QR video lưu nội dung học tập.", "đoạn thứ hai"],
+        "retrieved_stems": ["alpha", "alpha"], "retrieved_sources": ["alpha", "alpha"],
+        "retrieved_chunk_ids": ["17", "18"]})
+    assert payload["chunks"] == [
+        {"stem": "alpha", "chunk_id": "17", "snippet": "QR video lưu nội dung học tập."},
+        {"stem": "alpha", "chunk_id": "18", "snippet": "đoạn thứ hai"}]
+
+
+def test_payload_chunks_drop_id_when_tag_and_record_disagree():
+    import app.main as main
+    payload = {"answer": "a"}
+    main._attach_evidence(payload, {
+        "retrieved_chunks": ["[Nguồn: alpha, đoạn 99] text", "[Nguồn: alpha, đoạn 18] two"],
+        "retrieved_stems": ["alpha", "alpha"], "retrieved_chunk_ids": ["17", "18"]})
+    assert [(c["stem"], c["chunk_id"], c["snippet"]) for c in payload["chunks"]] == [
+        ("alpha", "", "text"), ("alpha", "18", "two")]
+
+
+def test_payload_chunks_fall_back_to_tag_when_ids_not_aligned():
+    import app.main as main
+    payload = {"answer": "a"}
+    main._attach_evidence(payload, {
+        "retrieved_chunks": ["[Nguồn: beta, đoạn 5] x", "y"],
+        "retrieved_stems": ["beta"], "retrieved_chunk_ids": ["5"]})
+    assert [(c["stem"], c["chunk_id"]) for c in payload["chunks"]] == [("beta", "5"), ("", "")]
+
+
+def test_gate_on_memory_answer_payload_carries_chunk_id(corpus, monkeypatch):  # noqa: F811
+    _qr_corpus(corpus, monkeypatch)
+    qb.base_env(monkeypatch, RAG_EVIDENCE_GATE="1")
+    monkeypatch.delenv("QUERY_LEGACY_WHOLE_CORPUS", raising=False)
+    scope, grant = authorize_sources(corpus.registry_path, user_id="alice", raw_sources=[])
+    factory = RequestRetrieverFactory(registry_path=corpus.registry_path,
+                                      index_dir=corpus.index_dir, video_root=corpus.video_root)
+    tree.ask_ai.return_value = "Theo tài liệu: QR video giữ nguyên đoạn trích"
+    g, _ = qb.build(retriever=qb.StubRetriever([]), retriever_for_state=factory.for_state,
+                    find_memory_candidates=tree.find_memory_candidates,
+                    answer_from_memory=tree.answer_from_memory_candidates,
+                    memory_evidence_texts=memory_evidence_texts, auth_required=True)
+    out = qb.run(g, qb.init_state(
+        "Tóm tắt", selected_sources=list(scope.source_stems), cache_scope="alice",
+        use_memory_tree=True, authorized_scope=scope.to_dict(),
+        authorized_grant={"user_id": "alice", "documents": [list(d) for d in grant.documents]}),
+        thread_id="cite")
+    import app.main as main
+    payload = dict(out.get("payload") or {})
+    main._attach_evidence(payload, out)
+    assert [(c["stem"], c["chunk_id"]) for c in payload["chunks"]] == [("alpha", "0")]

@@ -19,7 +19,7 @@ _lock = threading.RLock()
 # reopened whenever the path changed, so an evaluation reading a private index copy and
 # a production request in the same process kept swapping each other's handle.
 _conns: dict[tuple[str, bool], sqlite3.Connection] = {}
-_decode_cache: OrderedDict[tuple[str, str, int], str] = OrderedDict()
+_decode_cache: OrderedDict[tuple[str, str, int, str], str] = OrderedDict()
 _DECODE_CACHE_MAX = max(0, int(os.getenv("CHUNK_TEXT_DECODE_CACHE", "512")))
 
 
@@ -161,7 +161,9 @@ def _from_inline_or_video(chunk_id: int) -> Optional[str]:
         if not path.is_relative_to(root) or not path.is_file():
             return None
         video = str(path)
-    key = (str(store.active_index_dir()), video, fi)
+    # The checksum is part of the key: a cached text is only served for the chunk it was
+    # verified against, never for another row that points at the same frame.
+    key = (str(store.active_index_dir()), video, fi, entry.get("qr_checksum") or "")
     with _lock:
         if key in _decode_cache:
             _decode_cache.move_to_end(key)

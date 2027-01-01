@@ -86,6 +86,8 @@ def rebuild_owned_index(*, registry_path: Path, index_dir: Path, video_root: Pat
                         raise AllowlistError("qr_copy_integrity_failed")
                     copied[src] = target
                 entry.update(video=copied[src].relative_to(staging).as_posix(), frame_index=row.frame_index)
+                if row.qr_checksum:
+                    entry["qr_checksum"] = row.qr_checksum  # keep the copy checksum-verifiable
                 # QR remains canonical: do not embed duplicate inline text for video rows.
             else:
                 entry["text"] = texts[row.chunk_id]

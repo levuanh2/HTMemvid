@@ -59,6 +59,10 @@
   override gặp kết nối `None` (AttributeError); giờ gọi `store.refuse_writes` như `put_many`.
   Test cô lập: `test_index_append_quickwins.py` gán `store.META_PATH` không qua monkeypatch, và
   `iter_all` của port đọc cả text inline trong index.json, nên fixture rebuild phải ghim `META_PATH`.
+  (c, QR-PD-010 phần ghép) adapter đọc đoạn theo chủ sở hữu của port giải mã frame KHÔNG kèm
+  `qr_checksum`, chỉ dựa `text_sha256`; dòng cũ không có digest nhận nhầm đoạn của chunk khác khi
+  video bị nén lại. Giờ `OwnedChunk` mang `qr_checksum` và decoder nhận nó; `_decode_cache` có
+  checksum trong khoá; bản dựng index riêng (`rebuild_owned_index`) giữ `qr_checksum`.
 - **Lần 4 (Personal Dot, QR-PD-009):** dựng lại LẦN HAI trên chính kết quả lần một làm mất id 41 và
   heading (ra [40, 42]): lần một đã ghi `frame_index` VẬT LÝ (đúng theo 008), nhưng `_load_old_rows`
   lại dùng `frame_index` làm khoá ghép với frame LOGIC. Giờ mỗi dòng có `qr_frame` (danh tính logic,

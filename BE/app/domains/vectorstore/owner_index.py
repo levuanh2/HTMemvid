@@ -29,6 +29,7 @@ class OwnedChunk:
     frame_index: int | None
     category: str | None = None
     language: str | None = None
+    qr_checksum: str | None = None  # checksum of this chunk's QR payload, from ingest/rebuild
 
 
 def text_digest(text: str) -> str:
@@ -42,6 +43,9 @@ def _metadata_row(cid: int, row: dict) -> OwnedChunk:
     inline = row.get("text")
     if inline is not None and not isinstance(inline, str):
         raise AllowlistError("invalid_inline_text")
+    checksum = row.get("qr_checksum")
+    if checksum is not None and (not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{16}", checksum)):
+        raise AllowlistError("invalid_qr_checksum")
     video, frame = row.get("video"), row.get("frame_index")
     if video and (not isinstance(video, str) or type(frame) is not int or frame < 0):
         # A plain legacy inline document may have a video label but no frame pointer.
@@ -49,7 +53,8 @@ def _metadata_row(cid: int, row: dict) -> OwnedChunk:
             raise AllowlistError("invalid_qr_pointer")
         video = None
     return OwnedChunk(cid, row["source_id"], row["source_stem"], inline, digest,
-                      video or None, frame if video else None, row.get("category"), row.get("language"))
+                      video or None, frame if video else None, row.get("category"), row.get("language"),
+                      checksum if video else None)
 
 
 @dataclass(frozen=True)
@@ -158,7 +163,11 @@ def read_owned_texts(snapshot: OwnerIndexSnapshot,
             else:
                 decoder = decode_frame
             before = video.stat()
-            text = _accept_text(row, decoder(str(video), row.frame_index))
+            # The QR payload checksum, where the row has one, makes the decoder refuse another
+            # chunk's frame (re-encoded video): the text digest alone cannot check legacy rows.
+            raw = (decoder(str(video), row.frame_index, row.qr_checksum) if row.qr_checksum
+                   else decoder(str(video), row.frame_index))
+            text = _accept_text(row, raw)
             after = video.stat()
             if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
                 raise AllowlistError("qr_video_changed")

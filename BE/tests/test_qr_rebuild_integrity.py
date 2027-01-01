@@ -185,3 +185,70 @@ def test_paragraphs_in_the_version_21_range_survive_mp4(env):
     path, entries = cp.process_and_store_chunks(chunks, "v21", "2027-01-01T00:00:00")
     decoded = vu.decode_video_qr_payloads(path)
     assert [b for _i, _m, b in decoded] == [e["text"] for e in entries]
+
+
+# ---------------- QR-PD-008: pointers must address the PHYSICAL frame ----------------
+
+def _fmt2(pid, text, frame, frames):
+    head = cp._make_metadata_string(pid, 1, 1, "doc_md", "2027-01-01", cp._compute_checksum(text),
+                                    frame=frame, frames=frames, fmt=cp.QR_PAYLOAD_FORMAT)
+    return head + " " + text
+
+
+def _legacy_payload(pid, order, total, text):
+    return cp._make_metadata_string(pid, order, total, "doc_md", "2027-01-01",
+                                    cp._compute_checksum(text)) + " " + text
+
+
+def _video(payloads, name="dup"):
+    frames = []
+    for p in payloads:
+        f, ok = cp._create_qr_frame(p)
+        assert ok
+        frames.append(f)
+    return vu.save_qr_frames_to_video(frames, prefix=name)
+
+
+def _old_index(idir, path, rows):
+    (idir / "index.json").write_text(json.dumps({
+        str(cid): {"video": path, "frame_index": fi, "source_id": "s1", "source_stem": "doc_md",
+                   "heading_path": f"H{fi}"} for cid, fi in rows}, ensure_ascii=False), encoding="utf-8")
+
+
+def test_repeated_frame_pointers_decode_their_own_chunk(env):
+    # Personal Dot's fixture: physical frames [first, first, second], old ids 40/41 -> logical 0/1.
+    vdir, idir, captured = env
+    first, second = _fmt2("1", "Phần một.", 0, 2), _fmt2("2", "Phần hai.", 1, 2)
+    path = _video([first, first, second])
+    _old_index(idir, path, [(40, 0), (41, 1)])
+
+    out = rb.rebuild_faiss_index_from_videos()
+
+    assert out["status"] == "ok" and captured["ids"] == [40, 41]
+    assert captured["chunks"] == ["Phần một.", "Phần hai."]
+    for md, text in zip(captured["meta"], captured["chunks"]):
+        assert vu.decode_frame(md["video"], md["frame_index"]) == text
+        assert md["rebuild_exact"] is True
+
+
+def test_pointer_not_published_when_readback_fails(env, monkeypatch):
+    vdir, idir, captured = env
+    path = _video([_fmt2("1", "Một.", 0, 1)], name="rb")
+    _old_index(idir, path, [(7, 0)])
+    monkeypatch.setattr(rb, "decode_frame", lambda *_a: "đoạn khác")
+
+    out = rb.rebuild_faiss_index_from_videos()
+
+    assert captured["ids"] == [7] and "frame_index" not in captured["meta"][0]
+    assert out["num_pointers_refused"] == 1
+
+
+def test_legacy_parts_restored_from_old_index_are_not_exact(env):
+    vdir, idir, captured = env
+    path = _video([_legacy_payload("9", 1, 2, "Cũ một."), _legacy_payload("9", 2, 2, "Cũ hai.")], name="leg")
+    _old_index(idir, path, [(3, 0), (4, 1)])
+
+    rb.rebuild_faiss_index_from_videos()
+
+    assert captured["ids"] == [3, 4]
+    assert [md["rebuild_exact"] for md in captured["meta"]] == [False, False]

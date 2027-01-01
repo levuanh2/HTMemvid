@@ -36,7 +36,12 @@
   4. `_create_qr_frame` bỏ phiên bản 21 và ĐỌC LẠI frame vừa tạo; không đọc được thì thử phiên bản lớn
      hơn (tối đa 3 lần), vẫn không được thì frame thất bại → ingest thất bại (QR-PD-005). Ingest chậm
      hơn khoảng 30–50% ở bước tạo QR.
-- **Regression:** `tests/test_qr_rebuild_integrity.py` (7 test, QR thật + MP4 thật) và 5 test mới trong
+- **Lần 2 (Personal Dot, QR-PD-008):** video có frame lặp ([một, một, hai]) → bản đầu ghi `frame_index`
+  theo frame LOGIC trong header (0, 1) trong khi `decode_frame` seek frame VẬT LÝ → con trỏ 1 đọc ra
+  "một". Giờ ghép dòng cũ theo frame logic, nhưng `frame_index` là frame vật lý nơi phần đó được đọc,
+  và chỉ ghi con trỏ sau khi `decode_frame` đọc lại đúng nội dung (không thì không có con trỏ, văn bản
+  nằm inline, đếm ở `num_pointers_refused`). `rebuild_exact` chỉ đúng với fmt=2, không vì khớp dòng cũ.
+- **Regression:** `tests/test_qr_rebuild_integrity.py` (10 test, QR thật + MP4 thật) và 5 test mới trong
   `tests/test_mindmap_input_collector.py`; cả 12 hỏng trên 9886d12.
 - **Chưa sửa:** header QR vẫn không mang `source_id`/heading, nên khi MẤT HẲN index cũ, heading và
   chunk_id không khôi phục được (metadata lấy từ registry nếu có). `decode_frame` chưa so `frame=` trong

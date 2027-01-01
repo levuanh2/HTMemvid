@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.domains.vectorstore.store import append_to_index
-from app.domains.ingest.video_utils import decode_video_qr_payloads, parse_qr_payload, qr_checksum
+from app.domains.ingest.video_utils import decode_frame, decode_video_qr_payloads, parse_qr_payload, qr_checksum
 from shared.source_id import canonical_source_stem
 
 
@@ -85,6 +85,13 @@ def _registry_identity(index_dir: Path, video_file: str) -> Dict[str, str]:
         return {}
     sid, info = hits[0]
     return {"source_id": str(sid), "source_stem": canonical_source_stem(info.get("source_stem") or info.get("filename") or "")}
+
+
+def _pointer_reads_back(video_path: str, frame_index: int, text: str) -> bool:
+    try:
+        return decode_frame(video_path, frame_index) == text
+    except Exception:
+        return False
 
 
 class IncompleteRebuildError(RuntimeError):
@@ -248,7 +255,12 @@ def rebuild_faiss_index_from_videos(
 
                 order_tuple = _order_to_tuple(order_raw, fallback_rank=rank)
                 pos = _int_or_none(meta.get("frame"))
-                meta = {**meta, "_pos": pos if pos is not None and pos >= 0 else _frame_index}
+                # _pos: LOGICAL frame (header `frame`, the index the ingest wrote) to match the
+                # old index row; _phys: the PHYSICAL frame this copy was read from, which is
+                # what decode_frame seeks. They differ once a frame is repeated or dropped by
+                # transcoding (QR-PD-008).
+                meta = {**meta, "_pos": pos if pos is not None and pos >= 0 else _frame_index,
+                        "_phys": _frame_index}
                 grouped[(v.name, parent_id)].append((order_tuple, chunk_text, video_name, meta))
                 used_count += 1
             
@@ -271,6 +283,7 @@ def rebuild_faiss_index_from_videos(
 
         completeness: Dict[str, int] = {"complete": 0, "unverified": 0, "incomplete": 0}
         restored_ids: List[Optional[int]] = []
+        pointer_refused = 0
         incomplete: List[Dict[str, str]] = []
         for key in sorted(grouped.keys(), key=lambda k: (k[0], _parent_sort_key(k[1]))):
             vid_file, parent_id = key
@@ -298,9 +311,19 @@ def rebuild_faiss_index_from_videos(
             if all(olds) and len({o[0] for o in olds}) == len(olds):
                 # Index cũ còn: khôi phục TỪNG PHẦN với đúng chunk_id và metadata cũ.
                 for (t, m), (cid, row) in zip(uniq, olds):
-                    md = {k: vv for k, vv in row.items() if k not in ("text", "embedding")}
-                    md.update({"video": video_path, "frame_index": int(m["_pos"]),
-                               "rebuild_completeness": state, "rebuild_exact": True})
+                    md = {k: vv for k, vv in row.items() if k not in ("text", "embedding", "frame_index")}
+                    md.update({"video": video_path, "rebuild_completeness": state,
+                               # exact only for the lossless fmt=2 split, never because an
+                               # old row matched (legacy parts stay non-exact).
+                               "rebuild_exact": exact})
+                    # Publish a QR pointer only after reading it back from THIS video: the
+                    # physical frame must decode to exactly this part. Otherwise no pointer,
+                    # and the text stays inline (append_to_index keeps text without one).
+                    phys = int(m["_phys"])
+                    if _pointer_reads_back(video_path, phys, t):
+                        md["frame_index"] = phys
+                    else:
+                        pointer_refused += 1
                     reconstructed.append(t)
                     custom_metadata.append(md)
                     restored_ids.append(cid)
@@ -384,6 +407,7 @@ def rebuild_faiss_index_from_videos(
             "num_chunks": len(reconstructed),
             "num_videos": num_videos,
             "num_restored_ids": sum(1 for i in restored_ids if i is not None),
+            "num_pointers_refused": pointer_refused,
             **report,
         }
     except Exception as exc:

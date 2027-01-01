@@ -208,6 +208,9 @@ def build_query_graph(
     # (OwnerScopedRetriever bound to a fresh owner grant, or the legacy retriever only in
     # the benchmark-only whole-corpus mode). None keeps the single `retriever` (tests).
     retriever_for_state: Callable[..., Any] | None = None,
+    # Slice 6b part 3: re-read the Memory Tree candidate's evidence texts through the
+    # owner-bound retriever before the pre-generation gate (candidates carry IDs only).
+    memory_evidence_texts: Callable[..., Any] | None = None,
 ) -> Any:
     """
     LangGraph Query pipeline:
@@ -709,6 +712,12 @@ def build_query_graph(
                     if cand.get("route") == "memory":
                         if _evidence_gate.enabled():
                             candidates = cand.get("evidence_chunks") or []
+                            if memory_evidence_texts is not None and mem_kwargs.get("retriever") is not None:
+                                # Verified text, read now through the request's grant.
+                                # Unreadable or changed evidence -> no memory answer.
+                                candidates = memory_evidence_texts(cand, mem_kwargs["retriever"])
+                                if not candidates:
+                                    return {**state, "progress": 15, "current_node": "RetrieveMemory", "error": None}
                             sources = [item.get("source_stem") for item in candidates]
                             candidate_state = {
                                 **state, **mem_gate_patch, "runtime_path": "memory_tree",
@@ -810,6 +819,14 @@ def build_query_graph(
                 except Exception:
                     ret_version = None   # unknown version: no cache read, no cache write
                 _ret_versions.append(ret_version)
+                if owner_bound:
+                    # Slice 6b part 3 (Personal Dot on e393d96): a retrieval-cache hit would
+                    # skip the owner snapshot read and the exact grant check. Owner-bound
+                    # requests always read through their OwnerScopedRetriever and never
+                    # fill the retrieval cache (the answer cache still applies).
+                    return req_retriever.retrieve(
+                        retrieve_q, selected_sources=selected_sources, top_k=RETRIEVE_TOP_K,
+                        category=f_category, language=f_language)
                 cached = retrieval_cache_get(
                     retrieve_q, selected_sources, RETRIEVE_TOP_K, f_category, f_language, cache_scope,
                     ret_version,

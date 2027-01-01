@@ -337,12 +337,40 @@ def invalidate_query_caches(reason: str) -> None:
     print(f"query_cache_invalidated reason={reason} gen={_query_cache_gen}", flush=True)
 
 
+def _quiesces_query_cache(fn):
+    """Hold the answer and retrieval caches closed for the whole delete request.
+
+    Personal Dot on ea84b57: invalidating only AFTER the mutation leaves a window in
+    which an L1/L2 hit can still serve the deleted source. Inside the window read_epoch
+    returns None, so no key matches and nothing is read or written; the epoch moves
+    again when the window closes, so answers computed from pre-delete data stay unusable
+    (ported from StudyMap's _query_cache_quiesced)."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        global _query_cache_gen
+        llm_cache.begin_invalidation(None)
+        with _query_cache_lock:
+            _query_cache_gen += 1
+            _query_cache.clear()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            llm_cache.end_invalidation(None)
+    return wrapper
+
+
 def _get_cached_query(cache_key: str) -> Optional[dict]:
     now = time.time()
     if not _cache_key_is_current(cache_key):
         llm_cache.METRICS["stale_key_lookups"] += 1
         return None
     with _query_cache_lock:
+        # Re-check INSIDE the lock: an invalidation can land between the check and here.
+        if not _cache_key_is_current(cache_key):
+            llm_cache.METRICS["stale_key_lookups"] += 1
+            return None
         entry = _query_cache.get(cache_key)
         if entry:
             if now - entry["ts"] > QUERY_CACHE_TTL_SEC:
@@ -1677,6 +1705,7 @@ RETRIEVER = _HybridRetriever(index_path=INDEX_FAISS_PATH, meta_path=INDEX_META_J
 # Tree evidence). RETRIEVER above serves only the benchmark-only whole-corpus mode
 # (QUERY_LEGACY_WHOLE_CORPUS=1 with auth off); otherwise the request is refused.
 from app.domains.retrieval.request_retriever import RequestRetrieverFactory as _ReqRetrieverFactory  # noqa: E402
+from app.domains.memory.evidence import memory_evidence_texts as _memory_evidence_texts  # noqa: E402
 from app.domains.memory.tree import (  # noqa: E402
     find_memory_candidates as _find_memory_candidates,
     answer_from_memory_candidates as _answer_from_memory_candidates,
@@ -1707,7 +1736,8 @@ _graphs = _build_graphs(
     retriever=RETRIEVER,
     find_memory_candidates=_find_memory_candidates,
     answer_from_memory=_answer_from_memory_candidates,
-    query_deps={"retriever_for_state": REQUEST_RETRIEVERS.for_state},
+    query_deps={"retriever_for_state": REQUEST_RETRIEVERS.for_state,
+                "memory_evidence_texts": _memory_evidence_texts},
     collect_mindmap_input=collect_mindmap_input,
     mindmap_pipeline=_get_mindmap_pipeline(),
     persist_mindmap=mindmap_store.save_record,
@@ -1807,6 +1837,12 @@ def _attach_evidence(payload: dict, out: dict, max_chunks: int = 12) -> None:
             payload["sources"] = seen
     chunks = out.get("retrieved_chunks")
     stems = out.get("retrieved_stems")
+    ids = out.get("retrieved_chunk_ids")
+    # S6B-PD-002: use the graph's structured IDs/stems when they are aligned with the
+    # chunks (Memory Tree excerpts and INCLUDE_CHUNK_SOURCE_TAGS=0 carry no text tag).
+    # Only when they are missing or not aligned does the text tag decide.
+    aligned = (isinstance(chunks, list) and isinstance(ids, list) and isinstance(stems, list)
+               and len(ids) == len(chunks) and len(stems) == len(chunks))
     if isinstance(chunks, list) and chunks and not payload.get("chunks"):
         ev: list[dict] = []
         for i, c in enumerate(chunks[:max_chunks]):
@@ -1814,9 +1850,18 @@ def _attach_evidence(payload: dict, out: dict, max_chunks: int = 12) -> None:
             stem, chunk_id = "", ""
             m = _CITE_PREFIX_RE.match(text)
             if m:
+                text = text[m.end():]
+            if aligned:
+                stem = str(stems[i] or "").strip()
+                chunk_id = str(ids[i]).strip() if ids[i] is not None else ""
+                if m and (m.group(1).strip() != stem or m.group(2) != chunk_id):
+                    # Tag and structured record disagree: publish no chunk ID rather
+                    # than a coordinate that may point at another passage.
+                    logging.getLogger(__name__).warning("evidence_id_mismatch index=%d", i)
+                    chunk_id = ""
+            elif m:
                 stem = m.group(1).strip()
                 chunk_id = m.group(2)
-                text = text[m.end():]
             elif isinstance(stems, list) and i < len(stems) and stems[i]:
                 stem = str(stems[i]).strip()
             snippet = text.strip().replace("\x00", "")
@@ -2390,16 +2435,36 @@ def query():
     # carries no AuthorizedScope. Build it here from the stems that
     # _resolve_owned_query_sources already checked against the caller (owner-only, D3).
     authorized_scope = None
+    authorized_grant = None
     if auth_enforce:
+        # Slice 6b part 3 (Personal Dot on e393d96): the route takes ONE exact owner grant
+        # at request start (same eligibility rule as retrieval: owned, unique, ready,
+        # chunk_query) and hands its document IDs to the graph. Retrieval must see exactly
+        # these documents again, or it refuses. A source that is owned but not ready yet
+        # no longer poisons every question with an empty selection.
+        from app.domains.auth.query_scope import authorize_sources as _authorize_sources
+        from app.domains.vectorstore.allowlist import AllowlistError as _AllowlistError
+        raw_req = [s for s in (data.get('sources') or []) if s]
         try:
-            from app.domains.auth.query_scope import build_query_scope as _build_query_scope
-            authorized_scope = _build_query_scope(
-                user_id=q_uid, raw_sources=data.get('sources') or [],
-                resolved_sources=list(selected_sources or []), auth_protected=True,
-            ).to_dict()
-        except ValueError:
+            if not SOURCE_REGISTRY_PATH.exists() and not raw_req:
+                # Nothing uploaded yet on this install: no documents, not an error.
+                from app.domains.auth.query_scope import AuthorizedScope as _AS
+                from app.domains.vectorstore.allowlist import OwnerGrant as _OG
+                _scope = _AS.from_authorized(q_uid, [], all_sources=False, auth_protected=True)
+                _grant = _OG(q_uid, (), "", False)
+            else:
+                _scope, _grant = _authorize_sources(SOURCE_REGISTRY_PATH, user_id=q_uid,
+                                                    raw_sources=list(selected_sources) if raw_req else [])
+        except _AllowlistError as exc:
             _query_semaphore.release()
+            if str(exc) == "forbidden_source":
+                # Owned (checked above) but not ready for questions yet.
+                return jsonify({'error': 'source_not_ready'}), 409
             return jsonify({'error': 'Không thể xác minh phạm vi tài liệu cho câu hỏi này.'}), 403
+        selected_sources = list(_grant.stems) or list(_NO_OWNED_SOURCES)
+        authorized_scope = _scope.to_dict()
+        authorized_grant = {"user_id": _grant.user_id,
+                            "documents": [list(d) for d in _grant.documents]}
     # Conversation Context Layer: ensure the conversation row exists (flag-gated, fail-open).
     if _conversation_enabled() and not (conv_enforce and not req_user_id):
         try:
@@ -2557,6 +2622,7 @@ def query():
                 # auth_no_cache bypass.
                 "cache_scope": cache_scope,
                 "authorized_scope": authorized_scope,
+                "authorized_grant": authorized_grant,
                 "retrieved_chunks": [],
                 "retrieved_sources": [],
                 "context": "",
@@ -3066,6 +3132,7 @@ def delete_summary(summary_id: str):
 # 🗑️ Delete source
 # -------------------------
 @app.post('/delete-source')
+@_quiesces_query_cache
 def delete_source():
     uid, err = _require_app_user()
     if err:
@@ -3625,6 +3692,7 @@ def _validate_source_exists(source_id: str, source_stem: str) -> Tuple[bool, Opt
 
 
 @app.delete('/sources/<source_id>')
+@_quiesces_query_cache
 def delete_source_v2(source_id: str):
     """
     Xóa toàn bộ dữ liệu liên quan tới một source (clean delete).

@@ -139,3 +139,45 @@ def test_user_a_and_b_empty_sources_scoped(monkeypatch):
         ra, _ = be._resolve_owned_query_sources([], "A")
         rb, _ = be._resolve_owned_query_sources([], "B")
     assert ra == ["doc_a"] and rb == ["doc_b"]  # disjoint, no cross-user, no global
+
+
+# ---- Slice 6b part 3: the route pins one exact owner grant -----------------
+
+def _registry_file(be, monkeypatch, tmp_path, rows):
+    import json as _json
+    path = tmp_path / "source_registry.json"
+    path.write_text(_json.dumps(rows), encoding="utf-8")
+    monkeypatch.setattr(be, "SOURCE_REGISTRY_PATH", path)
+    monkeypatch.setattr(be, "_load_source_registry", lambda: _json.loads(path.read_text()))
+
+
+def test_query_state_carries_exact_request_start_grant(be, client, monkeypatch, tmp_path):
+    _registry_file(be, monkeypatch, tmp_path, {
+        "idA": {"source_stem": "doc_a", "user_id": "userA", "status": "ready"},
+        "idP": {"source_stem": "doc_p", "user_id": "userA", "status": "processing"},
+        "idB": {"source_stem": "doc_b", "user_id": "userB", "status": "ready"},
+    })
+    _protect(be, monkeypatch, "userA", on=True)
+    seen = []
+    monkeypatch.setattr(be, "_langgraph_invoke", lambda g, state, **k: seen.append(state) or {
+        "payload": {"answer": "ok"}, "status_code": 200})
+    r = client.post("/query", json={"q": "test", "sources": []})
+    assert r.status_code == 202, r.get_json()
+    for _ in range(50):
+        if seen:
+            break
+        time.sleep(0.02)
+    state = seen[0]
+    # Only the ready document, exact (source_id, stem), never the processing one.
+    assert state["selected_sources"] == ["doc_a"]
+    assert state["authorized_grant"] == {"user_id": "userA", "documents": [["idA", "doc_a"]]}
+    assert state["authorized_scope"]["source_stems"] == ["doc_a"]
+
+
+def test_query_owned_but_not_ready_source_409(be, client, monkeypatch, tmp_path):
+    _registry_file(be, monkeypatch, tmp_path, {
+        "idP": {"source_stem": "doc_p", "user_id": "userA", "status": "processing"},
+    })
+    _protect(be, monkeypatch, "userA", on=True)
+    r = client.post("/query", json={"q": "test", "sources": ["doc_p"]})
+    assert r.status_code == 409 and r.get_json()["error"] == "source_not_ready"

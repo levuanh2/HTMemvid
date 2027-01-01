@@ -61,11 +61,22 @@ class RequestRetrieverFactory:
             return _EmptyRetriever()
         picked = [s for s in (state.get("selected_sources") or [])
                   if s != query_scope.NO_OWNED_SOURCES_SENTINEL]
+        route = state.get("authorized_grant")
         try:
             grant = owner_grant(self.registry_path, scope.user_id, picked)
         except AllowlistError as exc:
             raise RequestScopeError(str(exc)) from exc
         if set(grant.stems) != set(scope.source_stems):
+            raise RequestScopeError("scope_grant_changed")
+        if not isinstance(route, Mapping):
+            # Personal Dot on d56c93f: no compatibility path. Only /query builds an
+            # owner scope, and it always pins the grant with it.
+            raise RequestScopeError("route_grant_missing")
+        # Exact membership taken by the route at request start: same user and the
+        # same (source_id, stem) documents. A source deleted, re-owned or replaced
+        # under the same stem since then is a refusal, not a silent re-grant.
+        want = tuple(tuple(d) for d in (route.get("documents") or []))
+        if route.get("user_id") != scope.user_id or want != grant.documents:
             raise RequestScopeError("scope_grant_changed")
         r = self._owner_cls(registry_path=self.registry_path, index_dir=self.index_dir,
                             video_root=self.video_root, user_id=scope.user_id,

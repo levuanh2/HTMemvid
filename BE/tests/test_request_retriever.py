@@ -57,9 +57,11 @@ def _factory(c, legacy=None):
 
 
 def _owner_state(c, user, stems, **over):
-    scope, _grant = authorize_sources(c["registry"], user_id=user, raw_sources=list(stems))
+    scope, grant = authorize_sources(c["registry"], user_id=user, raw_sources=list(stems))
     base = {"selected_sources": list(scope.source_stems), "cache_scope": user,
-            "authorized_scope": scope.to_dict()}
+            "authorized_scope": scope.to_dict(),
+            "authorized_grant": {"user_id": grant.user_id,
+                                 "documents": [list(d) for d in grant.documents]}}
     base.update(over)
     return qb.init_state("Video QR lưu gì?", **base)
 

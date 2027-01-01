@@ -65,33 +65,34 @@ def _int_or_none(v: Any) -> Optional[int]:
 def _check_parent(parts: List[Tuple[Tuple[int, int, int], str, str, Dict[str, str]]]) -> Tuple[str, Optional[str]]:
     """Return (completeness, reason) for one parent's decoded parts.
 
-    completeness: "complete" (fmt=2, declared total, orders exactly 1..total),
-    "unverified" (legacy header without a usable total; content kept but not claimed
-    complete), or "incomplete" (missing, duplicate or inconsistent parts)."""
+    "complete": every declared part 1..total is present once (any format with an integer
+    total, legacy headers included); "unverified": a legacy header whose total is missing
+    or dotted ("3.2"), so completeness cannot be checked; "incomplete": missing,
+    conflicting duplicate or inconsistent parts."""
     metas = [m for _o, _t, _v, m in parts]
-    totals = {m.get("total") for m in metas}
     fmts = {m.get("fmt") for m in metas}
     if len(fmts) > 1:
         return "incomplete", "mixed_format"
-    if fmts == {"2"}:
-        if len(totals) != 1:
-            return "incomplete", "inconsistent_total"
-        total = _int_or_none(next(iter(totals)))
-        if not total or total < 1:
-            return "incomplete", "bad_total"
-        seen: Dict[int, str] = {}
-        for (_o, text, _v, m) in parts:
-            order = _int_or_none(m.get("order"))
-            if order is None or not 1 <= order <= total:
-                return "incomplete", "bad_order"
-            if order in seen and seen[order] != text:
-                return "incomplete", "conflicting_duplicate"
-            seen[order] = text
-        if len(seen) != total:
-            return "incomplete", f"missing_parts:{total - len(seen)}"
-        return "complete", None
-    # Legacy (no fmt): totals like "3" or "3.2"; cannot prove exact restoration.
-    return "unverified", "legacy_header"
+    totals = {m.get("total") for m in metas}
+    integer_totals = all(_int_or_none(t) is not None and "." not in str(t) for t in totals)
+    if fmts != {"2"} and not integer_totals:
+        return "unverified", "legacy_header"
+    if len(totals) != 1:
+        return "incomplete", "inconsistent_total"
+    total = _int_or_none(next(iter(totals)))
+    if not total or total < 1:
+        return "incomplete", "bad_total"
+    seen: Dict[int, str] = {}
+    for (_o, text, _v, m) in parts:
+        order = _int_or_none(m.get("order"))
+        if order is None or "." in str(m.get("order")) or not 1 <= order <= total:
+            return "incomplete", "bad_order"
+        if order in seen and seen[order] != text:
+            return "incomplete", "conflicting_duplicate"
+        seen[order] = text
+    if len(seen) != total:
+        return "incomplete", f"missing_parts:{total - len(seen)}"
+    return "complete", None
 
 
 def rebuild_faiss_index_from_videos(
@@ -105,12 +106,14 @@ def rebuild_faiss_index_from_videos(
     - Reconstruct original chunks by grouping QR frames by parent_id and sorting by order
     - Rebuild /app/index/index.faiss and index.json from reconstructed chunk texts
 
-    QR-PD-004: a parent with missing, duplicate or inconsistent parts, or a video whose
-    declared frame count is not fully decoded, is incomplete. By default an incomplete
+    QR-PD-004: a parent with missing, duplicate or inconsistent parts (checked for every
+    header with an integer total, legacy included), or a video whose declared frame count
+    is not fully decoded, is incomplete; a legacy parent whose total is missing or dotted
+    is unverified. By default an incomplete
     rebuild raises IncompleteRebuildError and the old index is restored, so a partial
-    rebuild never replaces an intact index as if it were complete. allow_partial=True
-    rebuilds from complete (and legacy unverified) parents only and returns
-    status "partial" with the report.
+    rebuild never replaces an intact index as if it were complete; unverified parents
+    also refuse by default. allow_partial=True rebuilds complete and unverified parents
+    (incomplete ones are always left out) and returns status "partial" with the report.
     """
     from shared.paths import BE_ROOT
     data_dir = Path(os.environ.get("DATA_DIR", str(BE_ROOT)))
@@ -233,7 +236,8 @@ def rebuild_faiss_index_from_videos(
             if state == "incomplete":
                 incomplete.append({"video": vid_file, "parent": str(parent_id), "reason": reason or ""})
                 continue
-            if state == "complete":
+            exact = state == "complete" and parts[0][3].get("fmt") == "2"
+            if exact:
                 # fmt=2 parts are a lossless split: join exactly, dedupe identical repeats.
                 by_order: Dict[int, str] = {}
                 for _o, t, _v, m in parts:
@@ -256,6 +260,7 @@ def rebuild_faiss_index_from_videos(
                 "total_parts": 1,
                 "is_subchunk": False,
                 "rebuild_completeness": state,
+                "rebuild_exact": exact,
             })
 
         report = {
@@ -266,7 +271,9 @@ def rebuild_faiss_index_from_videos(
             "num_missing_frames": sum(missing_frames.values()),
             "missing_frames": missing_frames,
         }
-        partial = bool(incomplete or missing_frames)
+        # Unverified legacy parents cannot prove completeness either, so they too need
+        # an explicit opt-in before they replace the index.
+        partial = bool(incomplete or missing_frames or completeness["unverified"])
         if partial and not allow_partial:
             raise IncompleteRebuildError(report)
 

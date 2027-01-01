@@ -16,8 +16,12 @@
   dung, total không khớp); thiếu frame theo `frames` cũng bị phát hiện (kể cả mất trọn parent hoặc
   frame cuối, hoặc video không đọc được frame nào). Mặc định thiếu → `IncompleteRebuildError`, KHÔNG
   ghi index mới; `allow_partial=True` chỉ dựng phần đủ và trả `status="partial"` kèm báo cáo.
-- **Regression:** `tests/test_qr_completeness.py` (11 test, frame QR thật + MP4 thật; trên code cũ
-  hỏng cả 11), `test_qr_video_roundtrip.py` giờ so khớp rebuild CHÍNH XÁC từng ký tự.
+- **Lần 2 (Personal Dot, video kiểu cũ):** bản đầu chỉ kiểm `total/order` cho `fmt=2`, nên fixture
+  gốc (header cũ, phần 1/3 + 3/3) vẫn ra `status=ok`. Giờ mọi header có `total` nguyên đều được kiểm;
+  header cũ có `total` dạng "3.2" hoặc thiếu là `unverified` và cũng phải bật `allow_partial` mới
+  dựng. Job rebuild giữ số liệu (complete/unverified/incomplete/missing) ở cả kết quả lẫn lỗi.
+- **Regression:** `tests/test_qr_completeness.py` (15 test, frame QR thật + MP4 thật, gồm đúng
+  fixture gốc của Personal Dot; trên code cũ hỏng hết), `test_qr_video_roundtrip.py` giờ so khớp rebuild CHÍNH XÁC từng ký tự.
 - **Prevention:** mọi phép cắt nội dung trước khi mã hoá phải chứng minh ghép lại đúng input; mọi
   đường "phục hồi" phải tự kiểm được tính đủ (khai báo tổng trong dữ liệu), thiếu thì báo, không
   âm thầm trả ok.

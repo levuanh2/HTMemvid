@@ -136,10 +136,52 @@ def test_conflicting_duplicate_part_is_incomplete(env):
     assert ei.value.report["incomplete"][0]["reason"] == "conflicting_duplicate"
 
 
-def test_legacy_header_is_kept_but_marked_unverified(env):
+def _legacy(pid, order, total, text):
+    return cp._make_metadata_string(pid, order, total, "doc.pdf", "2026-12-31",
+                                    cp._compute_checksum(text)) + " " + text
+
+
+def test_legacy_integer_total_missing_middle_refuses_rebuild(env):
+    """Personal Dot's original QR-PD-004 fixture, unchanged: legacy headers, parts 1/3 + 3/3."""
     vdir, captured = env
-    legacy = cp._make_metadata_string("9", 1, 1, "doc.pdf", "2026-12-31", cp._compute_checksum("Cũ."))
-    _video_from_parts(vdir, [legacy + " Cũ."])
+    _video_from_parts(vdir, [_legacy("1", 1, 3, "Phần một."), _legacy("1", 3, 3, "Phần ba.")])
+    with pytest.raises(rb.IncompleteRebuildError) as ei:
+        rb.rebuild_faiss_index_from_videos()
+    assert ei.value.report["incomplete"][0]["reason"] == "missing_parts:1"
+    assert "chunks" not in captured
+
+
+def test_legacy_integer_total_complete_is_complete_but_not_exact(env):
+    vdir, captured = env
+    _video_from_parts(vdir, [_legacy("9", 1, 2, "Cũ một."), _legacy("9", 2, 2, "Cũ hai.")])
     res = rb.rebuild_faiss_index_from_videos()
-    assert res["status"] == "ok" and res["num_unverified"] == 1 and res["num_complete"] == 0
+    assert res["status"] == "ok" and res["num_complete"] == 1
+    assert captured["meta"][0]["rebuild_completeness"] == "complete"
+    assert captured["meta"][0]["rebuild_exact"] is False
+
+
+def test_legacy_dotted_total_is_unverified_and_needs_opt_in(env):
+    vdir, captured = env
+    _video_from_parts(vdir, [_legacy("4", "1.1", "1.2", "Nửa đầu."), _legacy("4", "1.2", "1.2", "Nửa sau.")])
+    with pytest.raises(rb.IncompleteRebuildError) as ei:
+        rb.rebuild_faiss_index_from_videos()
+    assert ei.value.report["num_unverified"] == 1
+    assert "chunks" not in captured
+    res = rb.rebuild_faiss_index_from_videos(allow_partial=True)
+    assert res["status"] == "partial" and res["num_unverified"] == 1
     assert captured["meta"][0]["rebuild_completeness"] == "unverified"
+
+
+def test_rebuild_job_keeps_refusal_report(env, monkeypatch):
+    """The job/API layer must surface the refusal and its counts, not a bare 'error'."""
+    import app.main as main
+    vdir, _ = env
+    _video_from_parts(vdir, [_legacy("1", 1, 3, "Phần một."), _legacy("1", 3, 3, "Phần ba.")])
+    stored = {}
+    monkeypatch.setattr(main, "_jobs_update_job", lambda jid, **kw: stored.update(kw), raising=False)
+    monkeypatch.setitem(main.jobs, "jr", {}) if isinstance(getattr(main, "jobs", None), dict) else None
+    monkeypatch.setattr(main, "REBUILD_LOCK_PATH", env[0].parent / "rebuild.lock", raising=False)
+    main.run_rebuild_index_job("jr")
+    assert stored.get("status") == "error"
+    assert "incomplete video rebuild" in stored.get("error_text", "")
+    assert stored.get("result", {}).get("num_incomplete") == 1

@@ -1,8 +1,9 @@
+import hashlib
 import json
 import os
 import re
 import unicodedata
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -10,8 +11,10 @@ from typing import List, Dict, Any, Optional, Tuple
 import faiss
 import numpy as np
 from app.clients.llm_factory import ask_ai, get_embedding_model
-from app.domains.vectorstore.store import MODEL_NAME
+from app.domains.vectorstore.store import MODEL_NAME, _actual_encoder_identity, _complete_identity
 from app.domains.vectorstore.embedding_utils import normalize_embeddings_array, safe_stack_vectors
+from app.domains.vectorstore.allowlist import AllowlistError
+from app.domains.vectorstore.owner_index import read_owner_index, read_owned_texts
 from shared.source_id import canonical_source_stem
 try:
     from shared.env_loader import load_project_env
@@ -71,35 +74,29 @@ def _normalize_video_stem(name: str) -> str:
     return canonical_source_stem(name)
 
 
-def _embed(text: str) -> List[float]:
-    """Embed single text (for backward compatibility)."""
-    text = (text or "").strip()
-    if not text:
-        return []
-    vec = _require_mem_model().encode([text], convert_to_numpy=True).astype("float32")[0]
-    return vec.tolist()
+def _producer(model):
+    """Identify the live memory encoder independently of chunk-index configuration."""
+    identity = _actual_encoder_identity(model)
+    return identity if _complete_identity(identity) else None
 
 
-def _embed_batch(texts: List[str], batch_size: int = 32) -> List[List[float]]:
-    """
-    Batch embedding để tối ưu tốc độ.
-    Trả về list embeddings tương ứng với từng text.
-    """
-    if not texts:
-        return []
-    
-    all_embeds = []
+def _encode_memory(model, producer, texts, **kwargs):
+    # LangChainEmbeddingAdapter resolves the backing encoder on each invocation.
+    if _producer(model) != producer:
+        raise RuntimeError("memory_encoder_changed")
+    vectors = model.encode(texts, convert_to_numpy=True, **kwargs).astype("float32")
+    if _producer(model) != producer:
+        raise RuntimeError("memory_encoder_changed")
+    return vectors
+
+
+def _embed_batch(texts, batch_size, model, producer):
+    vectors = []
     for i in range(0, len(texts), batch_size):
         batch = texts[i:i + batch_size]
-        batch_embeds = _require_mem_model().encode(
-            batch, 
-            convert_to_numpy=True, 
-            batch_size=batch_size,
-            show_progress_bar=False
-        ).astype("float32")
-        all_embeds.extend([vec.tolist() for vec in batch_embeds])
-    
-    return all_embeds
+        vectors.extend(_encode_memory(model, producer, batch, batch_size=batch_size,
+                                      show_progress_bar=False).tolist())
+    return vectors
 
 
 def _classify_intent_type(text: str, title: str = "") -> str:
@@ -387,8 +384,10 @@ def build_memory_tree_for_sources(source_stems: List[str]) -> Dict[str, Any]:
             chunks_by_src[stem].append(m_with_id)
 
     trees = _load_memory_trees()
+    model = _require_mem_model()
+    producer = _producer(model)
     current_model = _get_current_model_name()
-    current_dim = _get_current_embedding_dim()
+    current_dim = _get_current_embedding_dim(model)
     new_trees: List[Dict[str, Any]] = []
 
     # Filter: giữ lại trees KHÔNG trong norm_sources VÀ phải khớp model hiện tại
@@ -417,7 +416,7 @@ def build_memory_tree_for_sources(source_stems: List[str]) -> Dict[str, Any]:
         doc_id = f"mem_doc_{stem}"
         doc_text = _join_chunk_text(chunks_sorted, max_chars=8000)
         doc_summary = _llm_summarize_for_memory(doc_text, level="document")
-        doc_emb = _embed(doc_summary)
+        doc_emb = _encode_memory(model, producer, [doc_summary.strip()])[0].tolist() if doc_summary.strip() else []
 
         doc_intent = _classify_intent_type(doc_summary, f"Tài liệu: {stem}")
         
@@ -446,7 +445,8 @@ def build_memory_tree_for_sources(source_stems: List[str]) -> Dict[str, Any]:
             "version": "1.0",
             "status": "building",  # building → completed
             "embedding_model_name": _get_current_model_name(),
-            "embedding_dim": _get_current_embedding_dim(),
+            "embedding_dim": current_dim,
+            "memory_producer": producer,
             "nodes": [asdict(doc_node)],
         }
         # Lưu partial tree ngay để frontend có thể hiển thị document node
@@ -491,7 +491,7 @@ def build_memory_tree_for_sources(source_stems: List[str]) -> Dict[str, Any]:
         if section_data:
             section_summaries = [data[3] for data in section_data]  # Extract summaries
             batch_sz = int(os.environ.get("EMBED_BATCH_SIZE", "64"))
-            section_embeddings = _embed_batch(section_summaries, batch_size=batch_sz)
+            section_embeddings = _embed_batch(section_summaries, batch_sz, model, producer)
         else:
             section_embeddings = []
         
@@ -584,6 +584,7 @@ def _rebuild_memory_index(trees: List[Dict[str, Any]]) -> None:
 
     vectors: List[np.ndarray] = []
     meta_rows: List[Dict[str, Any]] = []
+    producers = []
     skipped_mismatched = 0
     skipped_empty = 0
     skipped_tree_mismatch = 0
@@ -618,6 +619,7 @@ def _rebuild_memory_index(trees: List[Dict[str, Any]]) -> None:
                 )
                 skipped_mismatched += 1
                 continue
+            producers.append(tree.get("memory_producer"))
             vectors.append(vec)
             meta_rows.append({
                 "memory_id": node["memory_id"],
@@ -653,9 +655,17 @@ def _rebuild_memory_index(trees: List[Dict[str, Any]]) -> None:
 
     index = faiss.IndexFlatL2(dim)
     index.add(xb)
-    faiss.write_index(index, str(MEMORY_INDEX_PATH))
+    data = faiss.serialize_index(index).tobytes()
+    MEMORY_INDEX_PATH.write_bytes(data)
 
+    # Derive from indexed trees only. Repacking old vectors must never confer
+    # the current encoder's identity on legacy or mixed-space artifacts.
+    producer = producers[0]
+    if not _complete_identity(producer) or any(value != producer for value in producers):
+        producer = None
     meta_obj = {
+        "memory_producer": producer,
+        "faiss_sha256": hashlib.sha256(data).hexdigest(),
         "index_built_at": _now_iso(),
         "dim": dim,
         "nodes": meta_rows,
@@ -676,9 +686,10 @@ def rebuild_memory_index() -> None:
     _rebuild_memory_index(trees)
 
 
-def _get_current_embedding_dim() -> int:
+def _get_current_embedding_dim(model=None) -> int:
     """Lấy embedding dimension thực tế từ model hiện tại (tránh hard-code)."""
-    model = _require_mem_model()
+    if model is None:
+        model = _require_mem_model()
     dummy = model.encode(["dimension_check"], convert_to_numpy=True, show_progress_bar=False)
     return int(dummy.shape[1])
 
@@ -688,7 +699,7 @@ def _get_current_model_name() -> str:
     return os.environ.get("EMBEDDING_MODEL_NAME", MODEL_NAME)
 
 
-def _load_memory_index():
+def _load_memory_index(*, model=None):
     """
     Load memory index với validation model/dim.
     Nếu mismatch thì bỏ qua (return None) để trigger rebuild.
@@ -698,14 +709,29 @@ def _load_memory_index():
     if not MEMORY_INDEX_PATH.exists() or not MEMORY_INDEX_META_PATH.exists():
         return None, None
     try:
-        index = faiss.read_index(str(MEMORY_INDEX_PATH))
         with open(MEMORY_INDEX_META_PATH, encoding="utf-8") as f:
             meta = json.load(f)
-        
+        if not isinstance(meta, dict):
+            return None, None
+        if model is None:  # Preserve the one-shot loader for historical indexes.
+            index = faiss.read_index(str(MEMORY_INDEX_PATH))
+        else:
+            producer = _producer(model)
+            if not producer or meta.get("memory_producer") != producer:
+                return None, None
+            data = MEMORY_INDEX_PATH.read_bytes()
+            if hashlib.sha256(data).hexdigest() != meta.get("faiss_sha256"):
+                return None, None
+            index = faiss.deserialize_index(np.frombuffer(data, dtype=np.uint8))
+            if not isinstance(index, faiss.IndexFlatL2):
+                return None, None
         stored_dim = meta.get("dim", 0)
         stored_model = meta.get("embedding_model_name", "")
         current_model = _get_current_model_name()
-        current_dim = _get_current_embedding_dim()
+        current_dim = _get_current_embedding_dim(model)
+        if model is not None and (current_dim != index.d or stored_dim != index.d
+                                  or meta.get("embedding_dim") != index.d):
+            return None, None
         
         # Check dimension mismatch
         if stored_dim and stored_dim != index.d:
@@ -724,7 +750,7 @@ def _load_memory_index():
             return None, None
         
         return index, meta
-    except Exception as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"⚠️ Không thể đọc memory_index: {exc}")
         return None, None
 
@@ -733,7 +759,7 @@ def _load_memory_index():
 # Query routing: classify query type
 # =========================
 
-def _classify_query_type(query: str) -> str:
+def _classify_query_type(query: str, *, legacy: bool = False) -> str:
     """
     Phân loại query_type chỉ bằng heuristic / regex (~1ms). Không gọi LLM.
     Trả về một trong:
@@ -768,7 +794,11 @@ def _classify_query_type(query: str) -> str:
     compare_kw = ["so sánh", "khác nhau", "compare", "versus", "đối chiếu", "khác biệt"]
     why_kw = ["tại sao", "vì sao", "why ", "why?", "lý do", "nguyên nhân", "explain why"]
 
-    if any(kw in q_lower for kw in overview_kw):
+    _task_kw = detail_kw + locate_kw + how_kw + compare_kw + why_kw
+    if (not legacy and re.search(r"nói về (gì|cái gì|điều gì|vấn đề gì|chủ đề gì)", q_lower)
+            and not any(kw in q_lower for kw in _task_kw)):
+        out = "overview"
+    elif any(kw in q_lower for kw in overview_kw):
         out = "overview"
     elif any(kw in q_lower for kw in main_kw):
         out = "main_points"
@@ -900,6 +930,283 @@ def generate_notebooklm_style_answer(question: str, human_context: str, intent_t
     return ask_ai(user_prompt, system_prompt=system_prompt, model=SLM_MODEL, feature="answer")
 
 
+_UNCALIBRATED_MEMORY_TYPES = frozenset({"overview", "main_points"})
+
+def _identity_label(identity) -> str:
+    if not _complete_identity(identity):
+        return ""
+    parts = [identity.get(k) for k in
+             ("embedding_provider", "embedding_model_name", "embedding_strategy")]
+    return "/".join(parts) if all(parts) else ""
+
+
+# Câu tóm tắt chỉ an toàn cho cây khi nó hỏi về CHÍNH tài liệu đang chọn. "Tóm tắt thủ
+# đô của Pháp" cũng là overview, nhưng hỏi về một chủ đề: FAISS vẫn trả node gần nhất
+# của tài liệu Python và cây sẽ trả lời từ đó (review Codex P1).
+# Luật: MỌI từ trong câu phải thuộc từ vựng tóm tắt / chỉ tài liệu / đại từ chỉ định (hoặc
+# là số). Một từ chủ đề lạ ("NASA", "games", "vũ trụ") là đủ để đi hybrid. Không dùng
+# "có từ chỉ tài liệu ở đâu đó": "chương" khớp "chương trình vũ trụ", "video" khớp
+# "video games" (review Codex delta P1).
+# ponytail: danh sách từ cố định; thay bằng phân loại có hiệu chỉnh khi có tập dev gán nhãn.
+_SUMMARY_VOCAB = frozenset("""
+tóm tắt tổng quan khái quát giới thiệu nội dung chính ý điểm các những cho tôi mình giúp
+hãy xin là gì về của được không ơi nào nêu liệt kê nói cái điều vấn đề chủ
+ngắn gọn súc tích bằng trong theo dạng câu đoạn dòng gạch đầu vài một hai ba bốn năm
+summary summarize overview main points the of please what is about in short brief
+""".split())
+_DOC_NOUNS = frozenset("""
+tài liệu file tệp văn bản bài giảng học viết video giáo trình slide chương phần mục pdf
+nguồn document doc lecture text source
+""".split())
+# Từ chỉ định: "tài liệu NÀY", "nguồn ĐÃ CHỌN", "NÓ". Thiếu nó thì danh từ tài liệu có thể là
+# chủ đề ("Tóm tắt video về giáo trình", review Codex delta 2 P2).
+_DEICTICS = frozenset("này đó đây trên nó đã chọn đang this it selected above".split())
+
+
+def _is_document_scoped(query: str) -> bool:
+    """True khi câu tóm tắt chỉ nhắm vào tài liệu đang chọn.
+
+    Mọi từ phải là từ tóm tắt/định dạng, danh từ tài liệu, từ chỉ định hoặc số. Nếu có
+    danh từ tài liệu thì phải có từ chỉ định. "Tóm tắt", "Tóm tắt PDF này ngắn gọn" đi cây;
+    "Tóm tắt chương trình vũ trụ", "Tóm tắt video về giáo trình" đi hybrid.
+    ponytail: luật từ vựng cố định, chỉ là cổng tạm khi CHƯA có ngưỡng đã hiệu chỉnh.
+    Sai về phía hybrid là an toàn (thêm 1 lần rerank); sai về phía cây vẫn nằm trong nguồn
+    được chọn. Thay bằng MEMORY_TREE_MIN_SIMILARITY đã hiệu chỉnh (Round 3)."""
+    words = re.findall(r"\w+", (query or "").lower())
+    if not words:
+        return False
+    if not all(w in _SUMMARY_VOCAB or w in _DOC_NOUNS or w in _DEICTICS or w.isdigit() for w in words):
+        return False
+    nouns = [i for i, w in enumerate(words) if w in _DOC_NOUNS]
+    if not nouns or any(w in _DEICTICS for w in words):
+        return True
+    # "ý chính CỦA tài liệu": sở hữu, chỉ tài liệu đang chọn. "video VỀ giáo trình": chủ đề.
+    first = nouns[0]
+    return first > 0 and words[first - 1] == "của" and "về" not in words[first:]
+
+
+def memory_route_decision(query_type: str, best_similarity: float, query: str = "", *, producer=None) -> Tuple[str, str]:
+    """("memory" | "hybrid", lý do). Không gọi mạng.
+
+    - `MEMORY_TREE_ROUTE_POLICY=legacy`: hành vi cũ (mọi node tìm được đều trả lời) —
+      công tắc rollback, không phải chế độ khuyến nghị.
+    - Có ngưỡng ĐÃ HIỆU CHỈNH: `MEMORY_TREE_MIN_SIMILARITY` + `MEMORY_TREE_THRESHOLD_IDENTITY`
+      khớp danh tính embedding hiện tại (ngưỡng đo trên không gian vector này, không mang
+      sang không gian khác).
+    - Chưa hiệu chỉnh: bảo thủ — chỉ overview/main_points đi Memory Tree.
+    """
+    policy = (os.getenv("MEMORY_TREE_ROUTE_POLICY") or "").strip().lower()
+    if policy == "legacy":
+        return "memory", "legacy_policy"
+    raw = (os.getenv("MEMORY_TREE_MIN_SIMILARITY") or "").strip()
+    bound = (os.getenv("MEMORY_TREE_THRESHOLD_IDENTITY") or "").strip()
+    if raw and bound:
+        try:
+            thr = float(raw)
+        except ValueError:
+            thr = None
+        if thr is not None and 0 <= thr <= 1 and bound == _identity_label(producer):
+            if best_similarity >= thr:
+                return "memory", "calibrated_above_threshold"
+            return "hybrid", "calibrated_below_threshold"
+    if query_type in _UNCALIBRATED_MEMORY_TYPES and _is_document_scoped(query):
+        return "memory", "uncalibrated_summary_question"
+    return "hybrid", "uncalibrated_conservative"
+
+
+def _memory_snapshot(retriever, selected_sources):
+    """Only the request's trusted OwnerScopedRetriever supplies identity and paths."""
+    grant = getattr(retriever, "expected_grant", None)
+    if not grant or not grant.documents or grant.user_id != retriever.user_id:
+        return None
+    if selected_sources is not None and not selected_sources:
+        return None
+    snapshot = read_owner_index(
+        registry_path=retriever.registry_path, index_dir=retriever.index_dir,
+        video_root=retriever.video_root, user_id=retriever.user_id,
+        requested_sources=grant.stems if selected_sources is None else selected_sources,
+    )
+    if (snapshot.grant.registry_sha256 != grant.registry_sha256
+            or snapshot.grant.documents != grant.documents):
+        return None
+    return snapshot
+
+
+def _rank_memory(q, query_type, top_k, snapshot):
+    strategy_top_k = top_k
+    preferred_node_type: Optional[str] = None
+    if query_type == "overview":
+        preferred_node_type = "document"
+        strategy_top_k = min(top_k, 3)
+    elif query_type == "main_points":
+        strategy_top_k = top_k + 2
+    elif query_type == "detail":
+        preferred_node_type = "section"
+        strategy_top_k = top_k + 3
+    elif query_type == "fact":
+        preferred_node_type = "section"
+    elif query_type == "how":
+        preferred_node_type = "section"
+        strategy_top_k = top_k + 2
+    elif query_type == "compare":
+        preferred_node_type = "section"
+        strategy_top_k = top_k + 3
+
+    try:
+        model = _require_mem_model()
+        producer = _producer(model)
+        idx, meta = _load_memory_index(model=model)
+    except RuntimeError:
+        return None
+    if not producer or not meta or meta.get("memory_producer") != producer:
+        return None
+    if idx is None:
+        return None
+    nodes_meta = meta.get("nodes") or []
+    if not nodes_meta:
+        return None
+
+    if idx.ntotal != len(nodes_meta) or meta.get("embedding_model_name") != _get_current_model_name():
+        return None
+    stems = snapshot.grant.stems
+    eligible = [i for i, row in enumerate(nodes_meta) if row.get("source_stem") in stems]
+    preferred = [i for i in eligible if nodes_meta[i].get("type") == preferred_node_type]
+    allowed = set(preferred or eligible)
+    if not allowed:
+        return None
+
+    # Exact L2 ranking. Search all positions so unrelated owners cannot crowd out hits.
+    try:
+        vector = _encode_memory(model, producer, [q])
+    except RuntimeError:
+        return None
+    if vector.shape != (1, idx.d) or not np.isfinite(vector).all():
+        return None
+    distances, positions = idx.search(vector, len(nodes_meta))
+    nodes = {}
+    indexed = {(row.get("source_stem"), row.get("tree_id")) for row in nodes_meta}
+    verified = set()
+    for tree in _load_memory_trees():
+        stem = tree.get("source_stem")
+        source = (stem, tree.get("tree_id"))
+        if source not in indexed:
+            continue
+        if (source in verified or tree.get("memory_producer") != producer
+                or not _tree_matches_current_embedding(tree, meta["embedding_model_name"], idx.d)):
+            return None
+        verified.add(source)
+        if stem not in stems:
+            continue
+        for node in tree.get("nodes", []):
+            key = (stem, tree.get("tree_id"), node.get("memory_id"), node.get("type"))
+            if key in nodes:
+                return None
+            nodes[key] = node
+
+    if verified != indexed:
+        return None
+    chunks = {str(row.chunk_id): row for row in snapshot.chunks}
+    evidence = {}
+    top_nodes = []
+    for distance, pos in zip(distances[0], positions[0]):
+        if pos not in allowed or not np.isfinite(distance) or distance < 0:
+            continue
+        row = nodes_meta[pos]
+        stem = row["source_stem"]
+        key = (stem, row.get("tree_id"), row.get("memory_id"), row.get("type"))
+        node = nodes.get(key)
+        if not node or not key[1] or not key[2]:
+            continue
+        refs = node.get("chunk_refs")
+        if not isinstance(refs, list):
+            continue
+        before = len(evidence)
+        for ref in refs:
+            cid = str(ref)
+            chunk = chunks.get(cid)
+            if chunk and chunk.source_stem == stem:
+                evidence[cid] = {"chunk_id": cid, "source_stem": stem, "source_id": chunk.source_id}
+            if len(evidence) == 5:
+                break
+        if len(evidence) == before:
+            continue
+        # Legacy summaries/titles have no source-ID binding. Never send them to generation.
+        top_nodes.append({"memory_id": key[2], "type": key[3], "source_stem": stem,
+                          "score": 1.0 / (1.0 + float(distance))})
+        if len(top_nodes) >= strategy_top_k or len(evidence) == 5:
+            break
+    if not evidence:
+        return None
+    best = top_nodes[0]["score"]
+    route, reason = memory_route_decision(query_type, best, q, producer=producer)
+    snapshot.assert_current()
+    return {
+        "query_type": query_type, "top_nodes": top_nodes, "primary_intent": None,
+        "evidence_chunks": list(evidence.values()), "evidence_chunk_ids": list(evidence),
+        "best_similarity": best, "route": route, "route_reason": reason,
+        "memory_producer": producer, "memory_revision": meta.get("faiss_sha256"),
+        "registry_revision": snapshot.grant.registry_sha256,
+        "index_revision": snapshot.metadata_sha256,
+    }
+
+
+def find_memory_candidates(query, selected_sources=None, top_k=5, *, retriever=None, cancel_cb=None):
+    """Search only. Pass a request-bound retriever with authorize_sources' expected_grant."""
+    q = (query or "").strip()
+    if not q or type(top_k) is not int or top_k <= 0 or (cancel_cb and cancel_cb()):
+        return None
+    kind = _classify_query_type(q)
+    if kind == "locate":
+        return None
+    try:
+        snapshot = _memory_snapshot(retriever, selected_sources)
+        if not snapshot or not snapshot.chunks:
+            return None
+        result = _rank_memory(q, kind, top_k, snapshot)
+        return None if cancel_cb and cancel_cb() else result
+    except (AllowlistError, OSError):
+        return None
+
+
+def answer_from_memory_candidates(query, cand, *, retriever=None, top_k=5, cancel_cb=None):
+    """Revalidate against request scope and current ranking. Never trust candidate content.
+
+    A model miss, provider timeout or cooperative cancellation returns None without
+    evidence. The graph owns deadlines, terminal cancellation and cache admission.
+    """
+    if not isinstance(cand, dict) or cand.get("route") != "memory":
+        return None
+    fresh = find_memory_candidates(query, top_k=top_k, retriever=retriever, cancel_cb=cancel_cb)
+    if not fresh or fresh != cand:
+        return None
+    try:
+        snapshot = _memory_snapshot(retriever, None)
+        if not snapshot or snapshot.metadata_sha256 != fresh["index_revision"]:
+            return None
+        rows = {str(row.chunk_id): row for row in snapshot.chunks}
+        selected = tuple(rows[cid] for cid in fresh["evidence_chunk_ids"])
+        texts = read_owned_texts(replace(snapshot, chunks=selected), decode_frame=retriever.decode_frame)
+        evidence = [{"chunk_id": str(row.chunk_id), "stem": row.source_stem,
+                     "text": texts[row.chunk_id].strip()[:400]} for row in selected]
+        context = "Trích đoạn liên quan:\n- " + "\n- ".join(e["text"] for e in evidence)
+        snapshot.assert_current()
+        if cancel_cb and cancel_cb():
+            return None
+        try:
+            answer = generate_notebooklm_style_answer(query, context)
+        except RuntimeError:
+            return None
+        snapshot.assert_current()
+        if not isinstance(answer, str) or not answer.strip() or (cancel_cb and cancel_cb()):
+            return None
+    except (AllowlistError, OSError):
+        return None
+    return {"answer": answer, "memory_nodes": fresh["top_nodes"], "evidence": evidence,
+            "evidence_chunk_ids": fresh["evidence_chunk_ids"], "query_type": fresh["query_type"],
+            "route_reason": fresh["route_reason"]}
+
+
+# Existing one-shot path for legacy graph callers only.
 def query_with_memory_tree(query: str, selected_sources: Optional[List[str]] = None, top_k: int = 5) -> Optional[Dict[str, Any]]:
     """
     Query theo pipeline với query routing:
@@ -925,7 +1232,7 @@ def query_with_memory_tree(query: str, selected_sources: Optional[List[str]] = N
         return None
 
     # Bước 1: Phân loại query_type
-    query_type = _classify_query_type(q)
+    query_type = _classify_query_type(q, legacy=True)
     print(f"🔍 Query type: {query_type}")
 
     # Bước 2: Routing strategy

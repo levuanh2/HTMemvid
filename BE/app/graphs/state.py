@@ -41,6 +41,9 @@ class QueryState(TypedDict):
     selected_sources: list
     use_memory_tree: bool
     authorized_scope: NotRequired[Optional[dict]]
+    # Slice 6b part 3: the exact owner grant (user_id, [source_id, stem] pairs) taken by
+    # the route at request start; retrieval must see exactly these documents again.
+    authorized_grant: NotRequired[Optional[dict]]
     evidence_set: NotRequired[Optional[dict]]
     # PR-R3-05 shadow consumers (RAG_EVIDENCE_PARITY=1): {stage: "ok" | code} and the
     # chunk ids the context was built from. Codes and ids only, never text.

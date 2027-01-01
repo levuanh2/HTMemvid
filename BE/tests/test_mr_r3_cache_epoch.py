@@ -620,3 +620,31 @@ def test_busy_marker_always_has_a_ttl_under_concurrent_begin_end(backend):
     assert problems == []
     assert client.exists(_BUSY()) == 0
     assert llm_cache._local_busy == 0
+
+
+def test_delete_route_keeps_caches_closed_while_it_mutates(backend, monkeypatch, tmp_path):
+    """Personal Dot on ea84b57: the delete must fence the caches for the whole mutation,
+    not invalidate after it. A key made before the delete is neither served nor
+    writable while the index is being changed, nor after."""
+    main, _rc = backend
+    key = _key(main)
+    main._set_cached_query(key, _VAL)
+    assert main._get_cached_query(key) is not None
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"1": {"source_stem": "doc", "video": "doc.mp4"}}), encoding="utf-8")
+    monkeypatch.setattr(main, "INDEX_META_JSON_PATH", meta)
+    seen = {}
+
+    def probe(stored):
+        seen["epoch"] = llm_cache.read_epoch("public")
+        seen["hit"] = main._get_cached_query(key)
+        main._set_cached_query(key, _VAL)
+        seen["l1_after_write"] = dict(main._query_cache)
+
+    monkeypatch.setattr(main, "delete_source_from_index", probe)
+    resp = main.app.test_client().post("/delete-source", json={"video": "doc"})
+    assert resp.status_code == 200 and "epoch" in seen, (resp.status_code, resp.get_json())
+    assert seen["epoch"] is None and seen["hit"] is None and seen["l1_after_write"] == {}
+    assert llm_cache.read_epoch("public") is not None  # the window closed again
+    assert main._get_cached_query(key) is None
+    assert main._get_cached_query(_key(main)) is None  # nothing was written meanwhile

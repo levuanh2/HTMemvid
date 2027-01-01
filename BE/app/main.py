@@ -1029,7 +1029,8 @@ def rebuild_index_from_video():
     return jsonify({"status": "started", "job_id": job_id}), 202
 
 
-_REBUILD_REPORT_KEYS = ("num_complete", "num_unverified", "num_incomplete", "num_missing_frames")
+_REBUILD_REPORT_KEYS = ("num_complete", "num_unverified", "num_incomplete", "num_missing_frames",
+                        "num_missing_sources")
 
 
 def _rebuild_report(src: Optional[Dict[str, Any]], *, status: str) -> Dict[str, Any]:

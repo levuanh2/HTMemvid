@@ -43,6 +43,14 @@
   nằm inline, đếm ở `num_pointers_refused`). `rebuild_exact` chỉ đúng với fmt=2, không vì khớp dòng cũ.
 - **Regression:** `tests/test_qr_rebuild_integrity.py` (14 test + 1 test chunker, QR thật + MP4 thật) và 5 test mới trong
   `tests/test_mindmap_input_collector.py`; cả 12 hỏng trên 9886d12.
+- **Lần 5 (Personal Dot, QR-PD-010):** dựng lại mặc định làm MẤT HẲN một tài liệu đã sẵn sàng
+  nhưng không có bản QR (`qr_recovery=false`, chỉ có text inline/sqlite) mà vẫn báo `ok`: rebuild
+  chỉ quét video, nên nguồn không có video không bao giờ được đếm. Giờ trước khi đổi bất cứ gì,
+  rebuild lập danh sách nguồn phải có (dòng index hiện tại + registry `index_ready`/`ready`) và từ
+  chối nếu có nguồn không video nào che (`missing_sources`, đếm trong /rebuild-status).
+  `allow_partial` không đủ; bỏ nguồn cần `allow_missing_sources=True` và ra `partial`. Khi từ chối
+  trước lúc đổi, không chép bản backup cũ đè lên (trước đây có thể). Giới hạn: sau khi đã bắt đầu
+  ghi thì khôi phục vẫn chỉ là best-effort cho FAISS+JSON, chưa gồm chunks.sqlite.
 - **Lần 4 (Personal Dot, QR-PD-009):** dựng lại LẦN HAI trên chính kết quả lần một làm mất id 41 và
   heading (ra [40, 42]): lần một đã ghi `frame_index` VẬT LÝ (đúng theo 008), nhưng `_load_old_rows`
   lại dùng `frame_index` làm khoá ghép với frame LOGIC. Giờ mỗi dòng có `qr_frame` (danh tính logic,

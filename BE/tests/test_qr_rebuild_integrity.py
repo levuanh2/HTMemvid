@@ -404,3 +404,119 @@ def test_repeated_rebuilds_with_real_index_and_sqlite_publication(tmp_path, monk
                 assert vu.decode_frame(row["video"], row["frame_index"], row["qr_checksum"]) == text
     finally:
         cts.reset_cache()
+
+
+# QR-PD-010: a queryable source with no QR copy must not vanish on the default rebuild.
+def _two_sources(idir, status):
+    """doc1 has a real QR video (row 40); doc2 was accepted without a QR copy (row 41, inline)."""
+    _path, entries, rows = _ingest_like_rows(["Tài liệu một."])
+    rows = {"40": rows["0"]}
+    rows["41"] = {"source_id": "s2", "source_stem": "tai_lieu_hai_md", "text": "Tài liệu hai.",
+                  "parent_id": "0", "sub_order": None, "total_parts": None, "is_subchunk": False,
+                  "category": "general", "heading_path": "H2"}
+    (idir / "index.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    (idir / "source_registry.json").write_text(json.dumps({
+        "s1": {"filename": "bai_giang.md", "source_stem": "bai_giang_md", "status": "ready",
+               "capabilities": {"chunk_query": True, "qr_recovery": True}},
+        "s2": {"filename": "tai_lieu_hai.md", "source_stem": "tai_lieu_hai_md", "status": status,
+               "capabilities": {"chunk_query": True, "qr_recovery": False}},
+    }), encoding="utf-8")
+    return rows
+
+
+@pytest.mark.parametrize("status", ["ready", "index_ready"])
+def test_default_rebuild_refuses_to_drop_a_source_without_qr_copy(env, status):
+    import app.domains.vectorstore.chunk_text_store as cts
+    vdir, idir, captured = env
+    _two_sources(idir, status)
+    (idir / "index.faiss").write_bytes(b"current-faiss")
+    (idir / "index_backup.faiss").write_bytes(b"older-backup")
+    cts.put_many([(40, "Tài liệu một."), (41, "Tài liệu hai.")])
+    before = {p.name: p.read_bytes() for p in idir.iterdir() if p.is_file() and p.suffix != ".sqlite"
+              and not p.name.startswith("chunks.sqlite")}
+    with pytest.raises(rb.IncompleteRebuildError) as ei:
+        rb.rebuild_faiss_index_from_videos()
+    rep = ei.value.report
+    assert rep["num_missing_sources"] == 1 and "1 source(s) with no QR copy" in str(ei.value)
+    assert rep["missing_sources"][0]["source_id"] == "s2" and rep["missing_sources"][0]["rows"] == 1
+    assert rep["missing_sources"][0]["status"] == status
+    assert "ids" not in captured  # refused before any store write
+    # Current index, registry and texts stay exactly as they were; no older backup is copied over.
+    assert (idir / "index.faiss").read_bytes() == b"current-faiss"
+    assert json.loads((idir / "index.json").read_text(encoding="utf-8")).keys() == {"40", "41"}
+    assert dict(cts.iter_all()) == {40: "Tài liệu một.", 41: "Tài liệu hai."}
+    for name in ("index.json", "source_registry.json"):
+        assert (idir / name).read_bytes() == before[name]
+
+
+def test_allow_partial_alone_does_not_drop_a_whole_source(env):
+    vdir, idir, captured = env
+    _two_sources(idir, "ready")
+    with pytest.raises(rb.IncompleteRebuildError):
+        rb.rebuild_faiss_index_from_videos(allow_partial=True)
+    assert "ids" not in captured
+
+
+def test_dropping_a_source_needs_its_own_opt_in_and_is_reported(env):
+    vdir, idir, captured = env
+    _two_sources(idir, "ready")
+    out = rb.rebuild_faiss_index_from_videos(allow_missing_sources=True)
+    assert out["status"] == "partial" and out["num_missing_sources"] == 1
+    assert [m["source_id"] for m in out["missing_sources"]] == ["s2"]
+    assert captured["ids"] == [40] and captured["chunks"] == ["Tài liệu một."]
+
+
+def test_registry_only_source_without_video_is_accounted_for(env):
+    """Index lost, registry still says the source is queryable: still refuse by default."""
+    vdir, idir, captured = env
+    _two_sources(idir, "ready")
+    (idir / "index.json").unlink()
+    with pytest.raises(rb.IncompleteRebuildError) as ei:
+        rb.rebuild_faiss_index_from_videos()
+    assert [m["source_id"] for m in ei.value.report["missing_sources"]] == ["s2"]
+    assert ei.value.report["missing_sources"][0]["rows"] == 0
+
+
+def test_source_without_qr_copy_survives_default_rebuild_with_real_publication(tmp_path, monkeypatch):
+    """QR-PD-010 with no stubs: real raw-FAISS append, index.json, chunks.sqlite, registry."""
+    import numpy as np
+    import faiss
+    import app.domains.vectorstore.chunk_text_store as cts
+    import app.domains.vectorstore.store as store
+    vdir, idir = tmp_path / "videos", tmp_path / "index"
+    vdir.mkdir()
+    idir.mkdir()
+    monkeypatch.delenv("SKIP_MODEL_LOAD", raising=False)
+    monkeypatch.setenv("USE_LC_VECTOR_STORE", "0")
+    monkeypatch.setattr(vu, "VIDEOS_DIR", str(vdir))
+    monkeypatch.setenv("VIDEO_DIR", str(vdir))
+    monkeypatch.setenv("INDEX_DIR", str(idir))
+    monkeypatch.setattr(store, "INDEX_DIR", idir)
+    monkeypatch.setattr(store, "INDEX_PATH", str(idir / "index.faiss"))
+    monkeypatch.setattr(store, "META_PATH", str(idir / "index.json"))
+
+    class _Enc:
+        def encode(self, texts, **_kw):
+            return np.array([[float(len(t)), 1.0] for t in texts], dtype="float32")
+    monkeypatch.setattr(store, "_require_embedding_model", lambda: _Enc())
+    cts.reset_cache()
+    try:
+        path = _video([_fmt2("1", "Tài liệu một.", 0, 1)], name="real")
+        store.append_to_index(["Tài liệu một."], custom_metadata=[
+            {"video": path, "frame_index": 0, "qr_frame": 0, "source_id": "s1", "source_stem": "real"}],
+            ids=[40])
+        store.append_to_index(["Tài liệu hai."], custom_metadata=[
+            {"source_id": "s2", "source_stem": "hai"}], ids=[41])
+        (idir / "source_registry.json").write_text(json.dumps({
+            "s1": {"source_stem": "real", "status": "ready", "capabilities": {"qr_recovery": True}},
+            "s2": {"source_stem": "hai", "status": "ready", "capabilities": {"qr_recovery": False}},
+        }), encoding="utf-8")
+        before = {n: (idir / n).read_bytes() for n in ("index.faiss", "index.json")}
+        with pytest.raises(rb.IncompleteRebuildError):
+            rb.rebuild_faiss_index_from_videos()
+        assert {n: (idir / n).read_bytes() for n in before} == before
+        assert faiss.read_index(str(idir / "index.faiss")).ntotal == 2
+        assert sorted(k for k in store._load_meta() if k.isdigit()) == ["40", "41"]
+        assert cts.get_text(40) == "Tài liệu một." and cts.get_text(41) == "Tài liệu hai."
+    finally:
+        cts.reset_cache()

@@ -213,7 +213,7 @@ def test_rebuild_status_returns_refusal_counts(client, env, monkeypatch, fallbac
     assert body["status"] == "error" and "incomplete video rebuild" in (body["error"] or "")
     assert body["num_videos"] == 1
     assert body["rebuild"] == {"status": "refused", "num_complete": 0, "num_unverified": 0,
-                               "num_incomplete": 1, "num_missing_frames": 0}
+                               "num_incomplete": 1, "num_missing_frames": 0, "num_missing_sources": 0}
 
 
 @pytest.mark.parametrize("fallback", [False, True], ids=["store", "in_memory"])

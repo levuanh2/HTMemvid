@@ -91,6 +91,59 @@ def _registry_identity(index_dir: Path, video_file: str) -> Dict[str, str]:
     return {"source_id": str(sid), "source_stem": canonical_source_stem(info.get("source_stem") or info.get("filename") or "")}
 
 
+_QUERYABLE_STATUSES = ("index_ready", "ready")  # both answer can_query in main.py
+
+
+def _source_key(source_id: Any, stem: Any) -> Tuple[str, str]:
+    return (str(source_id or ""), canonical_source_stem(str(stem or "")))
+
+
+def _expected_sources(index_json: Path, index_dir: Path) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Every source a rebuild must account for, read BEFORE anything is changed (QR-PD-010).
+
+    A source counts when the current index has rows for it, or the registry lists it as
+    queryable (index_ready or ready). A source accepted without a QR copy
+    (capability qr_recovery=false) has no video to scan, so without this inventory the
+    rebuild published an index without it and still reported ok."""
+    out: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    try:
+        meta = json.loads(index_json.read_text(encoding="utf-8")) if index_json.exists() else {}
+    except (OSError, ValueError):
+        meta = {}
+    for k, v in (meta or {}).items():
+        if not (isinstance(k, str) and k.isdigit() and isinstance(v, dict)):
+            continue
+        stem = v.get("source_stem") or Path(str(v.get("video") or "").replace("\\", "/")).stem
+        if not (v.get("source_id") or stem):
+            continue
+        e = out.setdefault(_source_key(v.get("source_id"), stem),
+                           {"source_id": v.get("source_id"), "source_stem": canonical_source_stem(str(stem)),
+                            "rows": 0, "status": None})
+        e["rows"] += 1
+    try:
+        reg = json.loads((index_dir / "source_registry.json").read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        reg = {}
+    for sid, info in reg.items():
+        if not isinstance(info, dict) or info.get("status") not in _QUERYABLE_STATUSES:
+            continue
+        caps = info.get("capabilities") if isinstance(info.get("capabilities"), dict) else {}
+        if caps.get("chunk_query") is False:
+            continue
+        stem = info.get("source_stem") or info.get("filename") or ""
+        key = _source_key(sid, stem)
+        # An index row without source_id for the same stem is the same source.
+        twin = _source_key("", stem)
+        if twin in out and key not in out:
+            out[key] = out.pop(twin)
+            out[key]["source_id"] = sid
+        e = out.setdefault(key, {"source_id": sid, "source_stem": canonical_source_stem(str(stem)),
+                                 "rows": 0, "status": None})
+        e["status"] = info.get("status")
+        e["qr_recovery"] = caps.get("qr_recovery")
+    return out
+
+
 def _pointer_reads_back(video_path: str, frame_index: int, text: str) -> bool:
     try:
         return decode_frame(video_path, frame_index) == text
@@ -104,7 +157,8 @@ class IncompleteRebuildError(RuntimeError):
     def __init__(self, report: Dict[str, Any]):
         super().__init__(
             f"incomplete video rebuild: {report.get('num_incomplete', 0)} incomplete parent(s), "
-            f"{report.get('num_missing_frames', 0)} missing frame(s)")
+            f"{report.get('num_missing_frames', 0)} missing frame(s), "
+            f"{report.get('num_missing_sources', 0)} source(s) with no QR copy")
         self.report = report
 
 
@@ -152,6 +206,7 @@ def rebuild_faiss_index_from_videos(
     progress_cb: Optional[Callable[[int, Optional[Dict[str, Any]]], None]] = None,
     *,
     allow_partial: bool = False,
+    allow_missing_sources: bool = False,
 ) -> Dict[str, Any]:
     """
     Video-as-source-of-truth:
@@ -167,6 +222,12 @@ def rebuild_faiss_index_from_videos(
     rebuild never replaces an intact index as if it were complete; unverified parents
     also refuse by default. allow_partial=True rebuilds complete and unverified parents
     (incomplete ones are always left out) and returns status "partial" with the report.
+
+    QR-PD-010: a source the current index or registry expects but no video covers (accepted
+    without a QR copy, or its video is gone) refuses the rebuild by default, before anything is
+    changed, and is listed in report["missing_sources"]. allow_partial does NOT cover it:
+    dropping whole sources needs its own opt-in, allow_missing_sources=True, and still returns
+    status "partial" with the list.
     """
     from shared.paths import BE_ROOT
     data_dir = Path(os.environ.get("DATA_DIR", str(BE_ROOT)))
@@ -196,6 +257,8 @@ def rebuild_faiss_index_from_videos(
     _report(0, {"num_videos": num_videos})
 
     old_rows, old_ids = _load_old_rows(index_json)
+    expected_sources = _expected_sources(index_json, index_dir)
+    mutated = False  # nothing is restored over the stores unless this run changed them
 
     # Backup old index for safety
     if index_faiss.exists():
@@ -359,7 +422,19 @@ def rebuild_faiss_index_from_videos(
             })
             restored_ids.append(None)
 
+        covered_ids = {str(md.get("source_id")) for md in custom_metadata if md.get("source_id")}
+        covered_stems = {canonical_source_stem(str(md.get("source_stem") or Path(md["video"]).name))
+                         for md in custom_metadata}
+        missing_sources = [
+            {"source_id": e["source_id"], "source_stem": e["source_stem"], "rows": e["rows"],
+             "status": e.get("status"), "qr_recovery": e.get("qr_recovery")}
+            for e in expected_sources.values()
+            if not ((e["source_id"] and str(e["source_id"]) in covered_ids) or
+                    (e["source_stem"] and e["source_stem"] in covered_stems))
+        ]
         report = {
+            "num_missing_sources": len(missing_sources),
+            "missing_sources": missing_sources,
             "num_complete": completeness["complete"],
             "num_unverified": completeness["unverified"],
             "num_incomplete": completeness["incomplete"],
@@ -372,6 +447,9 @@ def rebuild_faiss_index_from_videos(
         partial = bool(incomplete or missing_frames or completeness["unverified"])
         if partial and not allow_partial:
             raise IncompleteRebuildError(report)
+        if missing_sources and not allow_missing_sources:
+            raise IncompleteRebuildError(report)
+        partial = partial or bool(missing_sources)
 
         print(f"[REBUILD] reconstructed chunks={len(reconstructed)} decoded={decoded_count} used={used_count} skipped={skipped_count}")
         if not reconstructed:
@@ -379,6 +457,7 @@ def rebuild_faiss_index_from_videos(
         _report(85, {"num_chunks": len(reconstructed)})
 
         # Delete current index before rebuild
+        mutated = True
         if index_faiss.exists():
             index_faiss.unlink()
         if index_json.exists():
@@ -417,6 +496,11 @@ def rebuild_faiss_index_from_videos(
             **report,
         }
     except Exception as exc:
+        if not mutated:
+            # Refused before any change: leave the current stores byte-for-byte as they are
+            # (restoring could copy an older backup over them).
+            print(f"[REBUILD] refused err={exc} (nothing changed)")
+            raise
         print(f"[REBUILD] failed err={exc} -> restoring backup")
         # Restore backups best-effort
         try:

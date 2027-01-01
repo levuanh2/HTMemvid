@@ -204,6 +204,9 @@ QUERY_CACHE_MAX_SIZE = int(os.environ.get("QUERY_CACHE_MAX_SIZE", "200"))
 QUERY_CACHE_TTL_SEC = int(os.environ.get("CACHE_TTL_SEC", os.environ.get("QUERY_CACHE_TTL_SEC", "1800")))
 _query_cache: "OrderedDict[str, dict]" = OrderedDict()
 _query_cache_lock = threading.Lock()
+# L1 generation: bumped by invalidate_query_caches so keys built before a data change
+# never match again in this process (ported from StudyMap d8b3e0d2, GEN-06 / PR-R3-07).
+_query_cache_gen = 0
 
 # File lock để chặn rebuild đồng thời giữa nhiều gunicorn workers
 REBUILD_LOCK_PATH = INDEX_DIR / ".rebuild.lock"
@@ -279,13 +282,66 @@ def _make_query_cache_key(q: str, selected_sources: list, use_memory_tree: bool,
             "category": (f.get("category") or None),
             "language": (f.get("language") or None),
             "cache_scope": str(cache_scope or "public"),
+            # Data version (index.json) and cache generation/epoch when the query STARTED.
+            # Data changed meanwhile -> nobody looks this key up again, and the final write
+            # is refused by _set_cached_query (Personal Dot note on main.py L1 keys).
+            "index_version": llm_cache.index_version(),
+            "gen": _query_cache_gen,
+            # None while a data change is in progress: such a key never reads or writes.
+            "epoch": llm_cache.read_epoch(str(cache_scope or "public")),
         },
         ensure_ascii=False,
         sort_keys=True
     )
 
+
+def _cache_key_is_current(cache_key: str) -> bool:
+    """Does this key still match the current data? Unparseable keys or keys without the
+    version fields (old test keys) are treated as current, as before."""
+    try:
+        d = json.loads(cache_key)
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(d, dict):
+        return True
+    if "gen" in d and d.get("gen") != _query_cache_gen:
+        return False
+    if "gen" in d and "epoch" not in d:
+        return False
+    if "epoch" in d:
+        ep = d.get("epoch")
+        if ep is None or ep != llm_cache.read_epoch(str(d.get("cache_scope") or "public")):
+            return False
+    if "index_version" in d and d.get("index_version") != llm_cache.index_version():
+        return False
+    return True
+
+
+def invalidate_query_caches(reason: str) -> None:
+    """Forget every cached answer (L1 in-process + L2 Redis) after source data changed.
+
+    The epoch moves first, then the generation, then L1 is cleared, so a query already
+    running (holding an old key) cannot write back the entry just removed."""
+    global _query_cache_gen
+    try:
+        llm_cache.bump_epoch()
+    except Exception:
+        pass
+    with _query_cache_lock:
+        _query_cache_gen += 1
+        _query_cache.clear()
+    try:
+        llm_cache.invalidate_all()
+    except Exception:
+        pass
+    print(f"query_cache_invalidated reason={reason} gen={_query_cache_gen}", flush=True)
+
+
 def _get_cached_query(cache_key: str) -> Optional[dict]:
     now = time.time()
+    if not _cache_key_is_current(cache_key):
+        llm_cache.METRICS["stale_key_lookups"] += 1
+        return None
     with _query_cache_lock:
         entry = _query_cache.get(cache_key)
         if entry:
@@ -303,14 +359,25 @@ def _set_cached_query(cache_key: str, value: dict) -> None:
     if not (isinstance(_p, dict) and str(_p.get("answer") or "").strip()):
         llm_cache.METRICS["write_skipped_empty"] += 1
         return
+    # Query started before the data changed: its answer may use old data -> no write.
+    if not _cache_key_is_current(cache_key):
+        llm_cache.METRICS["write_skipped_stale"] += 1
+        llm_cache.logger.info("[cache] event=cache_write_skipped_stale")
+        return
     with _query_cache_lock:
+        # Re-check INSIDE the lock: an invalidation can land between the check and here.
+        if not _cache_key_is_current(cache_key):
+            llm_cache.METRICS["write_skipped_stale"] += 1
+            return
         if cache_key in _query_cache:
             _query_cache.move_to_end(cache_key)
         _query_cache[cache_key] = {"ts": time.time(), "value": value}
         while len(_query_cache) > QUERY_CACHE_MAX_SIZE:
             _query_cache.popitem(last=False)
     # L2: ghi semantic cache (chỉ khi classify_risk cho phép) — fire-and-forget, fail-open.
-    llm_cache.semantic_store(cache_key, value)
+    # semantic_store re-checks the key's epoch/index version itself.
+    if _cache_key_is_current(cache_key):
+        llm_cache.semantic_store(cache_key, value)
 
 
 # ============================================================================
@@ -3016,12 +3083,8 @@ def delete_source():
             except Exception as e:
                 print("delete_source_from_index failed:", stored, e)
 
-        # Cache Redis: index_version (mtime index.json) đã đổi nên entry cũ tự orphan;
-        # xoá chủ động thêm cho chắc (best-effort, fail-open).
-        try:
-            llm_cache.invalidate_all()
-        except Exception as e:
-            print("cache invalidate failed:", e)
+        # L1 + L2: the epoch moves, so no answer from before the delete is served again.
+        invalidate_query_caches("delete_source")
 
         # Xóa file video vật lý CHÍNH XÁC theo path đã lưu (KHÔNG glob).
         for stored in stored_names:
@@ -3612,6 +3675,9 @@ def delete_source_v2(source_id: str):
         
         # 5️⃣ DELETE REGISTRY
         registry_deleted = _delete_registry_entry(source_id)
+
+        # L1 + L2 answer caches: the deleted source must not be served from cache.
+        invalidate_query_caches("delete_source_v2")
 
         # 6️⃣ DELETE MINDMAPS liên quan tới source (best-effort)
         try:

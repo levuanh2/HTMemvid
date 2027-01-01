@@ -62,6 +62,33 @@ def _video_is_valid(path: str) -> bool:
         return False
 
 
+def _reservation(prefix: str, ts: str) -> str:
+    return os.path.join(VIDEOS_DIR, f".{prefix}_{ts}.reserve")
+
+
+def _reserve_video_ts(prefix: str) -> str:
+    from datetime import timedelta
+    base = datetime.now()
+    for k in range(3600):
+        ts = (base + timedelta(seconds=k)).strftime('%Y%m%d_%H%M%S')
+        if any(os.path.exists(f"{VIDEOS_DIR}/{prefix}_{ts}{ext}") for ext in ('.mp4', '.avi')):
+            continue
+        try:
+            fd = os.open(_reservation(prefix, ts), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return ts
+        except FileExistsError:
+            continue
+    raise RuntimeError("no free video name")
+
+
+def _release_reservation(prefix: str, ts: str) -> None:
+    try:
+        os.remove(_reservation(prefix, ts))
+    except OSError:
+        pass
+
+
 def save_qr_frames_to_video(frames: List[np.ndarray], prefix: str = 'memory') -> str:
     """Lưu video QR. Chọn codec bằng cách GHI THỬ rồi KIỂM TRA file đọc được —
     headless (opencv-python-headless) thường mở writer OK nhưng không encode được
@@ -70,8 +97,11 @@ def save_qr_frames_to_video(frames: List[np.ndarray], prefix: str = 'memory') ->
     if not frames:
         raise ValueError("No frames to save")
 
-    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
     safe_prefix = "".join(c if c.isalnum() or c in ('_', '-') else '_' for c in prefix)
+    # Tên video = prefix + "_YYYYMMDD_HHMMSS" (canonical_source_stem bỏ đúng hậu tố này, nên
+    # không đổi định dạng). Hai lần ingest cùng tên trong cùng một giây từng GHI ĐÈ video của
+    # lần đầu → giữ chỗ bằng O_EXCL, trùng thì lùi sang giây kế tiếp.
+    ts = _reserve_video_ts(safe_prefix)
     height, width = frames[0].shape[:2]
     bgr = [_to_bgr_uint8(f) for f in frames]
 
@@ -102,6 +132,7 @@ def save_qr_frames_to_video(frames: List[np.ndarray], prefix: str = 'memory') ->
 
         if _video_is_valid(out_path):
             print(f"[video] saved {len(frames)} frames via '{codec_str}' -> {out_path}")
+            _release_reservation(safe_prefix, ts)
             return out_path
         # file hỏng (0 frame) → xoá, thử codec/đuôi khác
         try:
@@ -109,6 +140,7 @@ def save_qr_frames_to_video(frames: List[np.ndarray], prefix: str = 'memory') ->
         except OSError:
             pass
 
+    _release_reservation(safe_prefix, ts)
     raise RuntimeError(f"Không codec nào ghi được video hợp lệ (đã thử {tried})")
 
 # ---------------------------------------------------------------------------
@@ -231,15 +263,21 @@ def decode_video_qr(path: str) -> List[tuple[int, str]]:
     return [(idx, body) for idx, _meta, body in decode_video_qr_payloads(path)]
 
 
-def decode_frame(path: str, frame_index: int) -> Optional[str]:
-    """Decode 1 frame theo index (recovery on-demand). None nếu không đọc được hoặc sai checksum."""
+def decode_frame(path: str, frame_index: int, expected_checksum: Optional[str] = None) -> Optional[str]:
+    """Decode 1 frame theo index (recovery on-demand). None nếu không đọc được hoặc sai checksum.
+
+    `expected_checksum` (checksum header của ĐÚNG chunk cần đọc, lưu trong index): frame
+    đọc được nhưng là của chunk khác (video nén lại đổi fps, lặp/mất frame, seek lệch) →
+    None thay vì trả nhầm nội dung mà checksum riêng của frame vẫn đúng."""
     cap = cv2.VideoCapture(path)
     try:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
         ret, frame = cap.read()
         if not ret:
             return None
-        _meta, body = _decode_frame_payload(frame, _detectors())
+        meta, body = _decode_frame_payload(frame, _detectors())
+        if body is not None and expected_checksum and (meta or {}).get("checksum") != expected_checksum:
+            return None
         return body
     finally:
         cap.release()

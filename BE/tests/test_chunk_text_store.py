@@ -28,10 +28,10 @@ def test_get_text_decodes_video_when_no_sqlite_no_inline(tmp_path, monkeypatch):
     cts = _setup(tmp_path)
     monkeypatch.setattr(store, "load_meta", lambda: {"7": {"video": "d.mp4", "frame_index": 2}})
     import app.domains.ingest.video_utils as vu
-    monkeypatch.setattr(vu, "decode_frame", lambda path, fi: "from_video" if (path == "d.mp4" and fi == 2) else None)
+    monkeypatch.setattr(vu, "decode_frame", lambda path, fi, *_: "from_video" if (path == "d.mp4" and fi == 2) else None)
     assert cts.get_text(7) == "from_video"
     # test caching: change decode_frame, should still return cached value
-    monkeypatch.setattr(vu, "decode_frame", lambda path, fi: None)
+    monkeypatch.setattr(vu, "decode_frame", lambda path, fi, *_: None)
     assert cts.get_text(7) == "from_video"
 
 def test_iter_all_uses_inline_when_sqlite_empty(tmp_path, monkeypatch):

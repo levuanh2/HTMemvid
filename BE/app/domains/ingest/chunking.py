@@ -73,6 +73,9 @@ def chunk_markdown_spans(
         chunk_size=size,
         chunk_overlap=overlap,
         separators=["\n\n", "\n", ". ", "! ", "? ", " ", ""],
+        # Dấu câu ở CUỐI mảnh trước: mặc định (keep_separator=True = "start") đẩy ". " sang
+        # đầu mảnh sau, nên chunk, sơ đồ tư duy và trích dẫn mở bằng ". Đại số..."
+        keep_separator="end",
         length_function=len,
     )
 

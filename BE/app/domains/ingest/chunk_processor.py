@@ -271,6 +271,9 @@ def process_and_store_chunks(chunks:list[str],video_name:str,timestamp:str,max_w
                 "total_parts": total if total > 1 else None,
                 "is_subchunk": total > 1,
                 "chunk_index": chunk_index,
+                # checksum của phần này trong header QR: decode_frame đối chiếu để không trả
+                # nội dung của frame khác (video bị nén lại / đổi fps / lặp frame).
+                "qr_checksum": _compute_checksum(part),
             }
             qr_tasks.append((task_index, prefixed_text, metadata_entry))
             task_index += 1

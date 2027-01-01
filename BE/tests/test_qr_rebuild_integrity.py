@@ -252,3 +252,70 @@ def test_legacy_parts_restored_from_old_index_are_not_exact(env):
 
     assert captured["ids"] == [3, 4]
     assert [md["rebuild_exact"] for md in captured["meta"]] == [False, False]
+
+
+# ---------------- medium: random access, same-second names, missing QR copy ----------------
+
+def test_decode_frame_refuses_a_frame_of_another_chunk(env, monkeypatch):
+    import app.domains.vectorstore.chunk_text_store as cts
+    import app.domains.vectorstore.store as store
+    vdir, idir, _captured = env
+    a, b = _fmt2("1", "Đoạn A.", 0, 2), _fmt2("2", "Đoạn B.", 1, 2)
+    path = _video([a, a, b], name="shift")  # physical frame 1 holds A again (transcode shift)
+    ck_b = vu.qr_checksum("Đoạn B.")
+    assert vu.decode_frame(path, 1, ck_b) is None
+    assert vu.decode_frame(path, 1, vu.qr_checksum("Đoạn A.")) == "Đoạn A."
+    entry = {"video": path, "frame_index": 1, "qr_checksum": ck_b}
+    monkeypatch.setattr(store, "load_meta", lambda: {"5": entry})
+    assert cts.get_text(5) is None  # never A's text for B's row
+
+
+def test_ingest_entries_carry_their_qr_checksum(env):
+    _path, entries = cp.process_and_store_chunks(["Một.", VI * 30], "ck", "2027-01-01T00:00:00")
+    assert all(e["qr_checksum"] == vu.qr_checksum(e["text"]) for e in entries)
+
+
+def test_same_name_twice_in_one_second_keeps_both_videos(env):
+    p1, _e1 = cp.process_and_store_chunks(["Bản 1: nội dung cũ."], "bai_giang_md", None)
+    p2, _e2 = cp.process_and_store_chunks(["Bản 2: nội dung mới."], "bai_giang_md", None)
+    assert p1 != p2
+    assert vu.decode_frame(p1, 0) == "Bản 1: nội dung cũ."
+    from shared.source_id import canonical_source_stem
+    assert canonical_source_stem(p1) == canonical_source_stem(p2) == "bai_giang_md"
+
+
+def test_source_without_qr_video_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setenv("SKIP_MODEL_LOAD", "1")
+    monkeypatch.setenv("USE_MARKDOWN_INGEST", "0")
+    import shared.config as cfg
+    cfg.reload()
+    calls = []
+
+    def fake_process(chunks, video_name, timestamp):
+        return "", [{"text": c, "parent_id": None, "sub_order": None, "total_parts": None,
+                     "is_subchunk": False, "chunk_index": i, "frame_index": i} for i, c in enumerate(chunks)]
+
+    from app.graphs.ingest_graph import build_ingest_graph
+    g = build_ingest_graph(
+        update_source_status=lambda *a, **k: calls.append(k), data_dir=tmp_path,
+        extract_text=lambda p: "Nội dung đủ dài cho một chunk.", split_text=lambda t: [t],
+        process_and_store_chunks=fake_process,
+        append_to_index=lambda *a, **k: None, build_memory_tree_for_sources=lambda s: None,
+        jobs_update=None)
+    f = tmp_path / "doc.txt"
+    f.write_text("x", encoding="utf-8")
+    g.invoke({"job_id": "j", "source_id": "s", "file_path": str(f), "filename": "doc.txt",
+              "progress": 0, "current_node": "", "artifacts": {}, "error": None},
+             config={"configurable": {"thread_id": "jq"}})
+    caps = [c["capabilities"] for c in calls if c.get("capabilities")]
+    assert caps and all(c["qr_recovery"] is False for c in caps)
+
+
+def test_chunks_do_not_start_with_the_previous_sentence_period():
+    from app.domains.ingest.chunking import chunk_markdown_spans
+    para = ("Một quan hệ là một bảng gồm các bộ và thuộc tính. "
+            "Khoá chính xác định duy nhất mỗi bộ trong quan hệ. ") * 40
+    doc, pieces = chunk_markdown_spans("# Chương 1\n\n## 1.2 Mô hình\n\n" + para, chunk_size=400, chunk_overlap=60)
+    assert len(pieces) > 2
+    assert not [p["text"][:12] for p in pieces if p["text"].lstrip().startswith(".")]
+    assert all(p["start"] == -1 or doc[p["start"]:p["end"]] == p["text"] for p in pieces)

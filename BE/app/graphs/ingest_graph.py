@@ -200,7 +200,10 @@ def build_ingest_graph(
                 video_name=video_name,
                 timestamp=timestamp,
             )
-            log_node_event(state["job_id"], "ProcessChunks", "ok", t.ms(), {"frames": len(metadata_entries)})
+            # Lưu video lỗi không chặn index (video là lưu trữ phụ), nhưng phải ghi nhận:
+            # nguồn này KHÔNG có bản QR để khôi phục.
+            log_node_event(state["job_id"], "ProcessChunks", "ok" if video_path else "degraded", t.ms(),
+                           {"frames": len(metadata_entries), "video_saved": bool(video_path)})
             return {
                 **state,
                 "video_name": video_name,
@@ -249,6 +252,8 @@ def build_ingest_graph(
                     "video": state.get("video_path") or "",
                     "frame_index": entry.get("frame_index"),
                 }
+                if entry.get("qr_checksum"):
+                    md["qr_checksum"] = entry["qr_checksum"]
                 if doc_meta:
                     md.update(doc_meta)  # source/category/date/language (doc-level)
                 hp = _heading_for(i, entry)
@@ -299,7 +304,7 @@ def build_ingest_graph(
                 status="index_ready",
                 progress=0.7,
                 substatus="faiss_ready",
-                capabilities={"chunk_query": True, "memory_query": False},
+                capabilities={"chunk_query": True, "memory_query": False, "qr_recovery": bool(state.get("video_path"))},
             )
 
             log_node_event(state["job_id"], "EmbedAndIndex", "ok", t.ms(), {"chunks": len(all_chunks)})
@@ -328,7 +333,7 @@ def build_ingest_graph(
                 status="ready",
                 progress=1.0,
                 substatus="memory_tree_ready",
-                capabilities={"chunk_query": True, "memory_query": True},
+                capabilities={"chunk_query": True, "memory_query": True, "qr_recovery": bool(state.get("video_path"))},
             )
 
             log_node_event(state["job_id"], "BuildMemoryTree", "ok", t.ms())
@@ -342,7 +347,7 @@ def build_ingest_graph(
                     status="index_ready",
                     progress=0.8,
                     substatus="memory_tree_failed",
-                    capabilities={"chunk_query": True, "memory_query": False},
+                    capabilities={"chunk_query": True, "memory_query": False, "qr_recovery": bool(state.get("video_path"))},
                     error=str(e),
                 )
             except Exception:

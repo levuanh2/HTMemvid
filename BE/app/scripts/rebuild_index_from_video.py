@@ -322,6 +322,7 @@ def rebuild_faiss_index_from_videos(
                     phys = int(m["_phys"])
                     if _pointer_reads_back(video_path, phys, t):
                         md["frame_index"] = phys
+                        md["qr_checksum"] = qr_checksum(t)
                     else:
                         pointer_refused += 1
                     reconstructed.append(t)

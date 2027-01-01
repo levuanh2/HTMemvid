@@ -120,7 +120,7 @@ def _from_inline_or_video(chunk_id: int) -> Optional[str]:
             return _decode_cache[key]
         from app.domains.ingest import video_utils
         try:
-            txt = video_utils.decode_frame(str(video), int(fi))
+            txt = video_utils.decode_frame(str(video), int(fi), entry.get("qr_checksum"))
         except Exception:
             txt = None
         if txt:
@@ -185,7 +185,7 @@ def rebuild_from_videos() -> int:
         t = (v.get("text") or "").strip()
         if not t and v.get("video") and v.get("frame_index") is not None:
             try:
-                t = video_utils.decode_frame(str(v["video"]), int(v["frame_index"])) or ""
+                t = video_utils.decode_frame(str(v["video"]), int(v["frame_index"]), v.get("qr_checksum")) or ""
             except Exception:
                 t = ""
         if t:

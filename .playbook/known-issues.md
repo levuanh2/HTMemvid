@@ -41,12 +41,19 @@
   "một". Giờ ghép dòng cũ theo frame logic, nhưng `frame_index` là frame vật lý nơi phần đó được đọc,
   và chỉ ghi con trỏ sau khi `decode_frame` đọc lại đúng nội dung (không thì không có con trỏ, văn bản
   nằm inline, đếm ở `num_pointers_refused`). `rebuild_exact` chỉ đúng với fmt=2, không vì khớp dòng cũ.
-- **Regression:** `tests/test_qr_rebuild_integrity.py` (10 test, QR thật + MP4 thật) và 5 test mới trong
+- **Regression:** `tests/test_qr_rebuild_integrity.py` (14 test + 1 test chunker, QR thật + MP4 thật) và 5 test mới trong
   `tests/test_mindmap_input_collector.py`; cả 12 hỏng trên 9886d12.
+- **Lần 3 (lỗi mức trung bình, cùng review):**
+  - `decode_frame` chỉ kiểm checksum của chính frame đọc được, nên video nén lại đổi fps (59/60 lần)
+    hay lặp frame trả nội dung của chunk khác. Giờ index lưu `qr_checksum` của từng phần (ingest và
+    rebuild), `decode_frame(..., expected_checksum)` trả None khi frame là của chunk khác.
+  - Hai lần ingest cùng tên trong cùng một giây ghi đè video lần đầu. Giờ giữ chỗ tên bằng O_EXCL,
+    trùng thì lùi sang giây sau (giữ định dạng `_YYYYMMDD_HHMMSS` mà `canonical_source_stem` cần).
+  - Lưu video lỗi bị nuốt lặng lẽ. Giờ event `ProcessChunks` là `degraded` với `video_saved=false`,
+    và capabilities của nguồn có `qr_recovery` (false khi không có bản QR).
 - **Chưa sửa:** header QR vẫn không mang `source_id`/heading, nên khi MẤT HẲN index cũ, heading và
-  chunk_id không khôi phục được (metadata lấy từ registry nếu có). `decode_frame` chưa so `frame=` trong
-  header với frame được hỏi (video nén lại đổi fps → đọc nhầm đoạn). Hai lần ingest cùng tên trong
-  cùng một giây vẫn ghi đè video. Kho LangChain (`index.pkl`) không được rebuild dọn.
+  chunk_id không khôi phục được (metadata lấy từ registry nếu có). Kho LangChain (`index.pkl`) không
+  được rebuild dọn.
 - **Prevention:** test cho dữ liệu dẫn xuất phải dựng bằng CHÍNH hàm ghi thật (chunk_processor,
   ingest_graph), không tự bịa dạng dữ liệu. Mọi đường "khôi phục" phải kiểm cả metadata và định danh,
   không chỉ văn bản. Mọi đường xoá phải liệt kê đủ các kho giữ cùng dữ liệu (index, sqlite, video,
@@ -82,6 +89,15 @@
 - **Prevention:** mọi phép cắt nội dung trước khi mã hoá phải chứng minh ghép lại đúng input; mọi
   đường "phục hồi" phải tự kiểm được tính đủ (khai báo tổng trong dữ liệu), thiếu thì báo, không
   âm thầm trả ok.
+
+## (ĐÃ SỬA 2027-01-01) Chunk mở đầu bằng ". " của câu trước
+
+- **Triệu chứng:** nhiều chunk (và nút sơ đồ tư duy, trích dẫn) bắt đầu bằng ". Đại số quan hệ...".
+- **Root cause:** `RecursiveCharacterTextSplitter` mặc định `keep_separator=True` (= "start") gắn
+  separator ". " vào ĐẦU mảnh sau.
+- **Fix:** `keep_separator="end"` trong `chunking.chunk_markdown_spans`. Lưu ý: ranh giới chunk của lần
+  ingest MỚI đổi (index cũ giữ nguyên); so sánh benchmark cần ingest lại cả hai phía.
+- **Regression:** `test_chunks_do_not_start_with_the_previous_sentence_period`.
 
 ## (ĐÃ SỬA 2026-07-17) Huỷ tóm tắt kẹt "Đang huỷ… (36%)" mãi — cancel job không còn executor + FE poller không biết "interrupted"
 

@@ -66,7 +66,11 @@ def _load_old_rows(index_json: Path) -> Tuple[Dict[Tuple[str, int], Tuple[int, D
         if not (isinstance(k, str) and k.isdigit() and isinstance(v, dict)):
             continue
         ids.append(int(k))
-        video, frame = v.get("video"), v.get("frame_index")
+        # Logical identity: `qr_frame` (the frame the ingest wrote, header `frame` for fmt=2),
+        # kept apart from the physical seek pointer `frame_index` (QR-PD-009). Rows from before
+        # `qr_frame` existed were written by the ingest, whose frame_index IS the logical frame.
+        video = v.get("video")
+        frame = v.get("qr_frame") if isinstance(v.get("qr_frame"), int) else v.get("frame_index")
         if isinstance(video, str) and video and isinstance(frame, int) and frame >= 0:
             rows[(Path(video.replace("\\", "/")).name, frame)] = (int(k), v)
     return rows, ids
@@ -312,7 +316,8 @@ def rebuild_faiss_index_from_videos(
                 # Index cũ còn: khôi phục TỪNG PHẦN với đúng chunk_id và metadata cũ.
                 for (t, m), (cid, row) in zip(uniq, olds):
                     md = {k: vv for k, vv in row.items() if k not in ("text", "embedding", "frame_index")}
-                    md.update({"video": video_path, "rebuild_completeness": state,
+                    md.update({"video": video_path, "qr_frame": int(m["_pos"]),
+                               "rebuild_completeness": state,
                                # exact only for the lossless fmt=2 split, never because an
                                # old row matched (legacy parts stay non-exact).
                                "rebuild_exact": exact})

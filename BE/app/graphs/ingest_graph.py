@@ -254,6 +254,8 @@ def build_ingest_graph(
                 }
                 if entry.get("qr_checksum"):
                     md["qr_checksum"] = entry["qr_checksum"]
+                if entry.get("qr_frame") is not None:
+                    md["qr_frame"] = entry["qr_frame"]
                 if doc_meta:
                     md.update(doc_meta)  # source/category/date/language (doc-level)
                 hp = _heading_for(i, entry)

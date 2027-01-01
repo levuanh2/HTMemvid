@@ -319,3 +319,88 @@ def test_chunks_do_not_start_with_the_previous_sentence_period():
     assert len(pieces) > 2
     assert not [p["text"][:12] for p in pieces if p["text"].lstrip().startswith(".")]
     assert all(p["start"] == -1 or doc[p["start"]:p["end"]] == p["text"] for p in pieces)
+
+
+# ---------------- QR-PD-009: identity survives repeated rebuilds ----------------
+
+def _publish(idir, captured):
+    """Write what append_to_index would publish, so the next rebuild reads it as the old index."""
+    rows = {}
+    for cid, md, text in zip(captured["ids"], captured["meta"], captured["chunks"]):
+        row = dict(md)
+        if row.get("frame_index") is None:
+            row["text"] = text
+        rows[str(cid)] = row
+    (idir / "index.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+
+
+def test_repeated_rebuilds_keep_ids_headings_and_pointers(env):
+    vdir, idir, captured = env
+    first, second = _fmt2("1", "Phần một.", 0, 2), _fmt2("2", "Phần hai.", 1, 2)
+    path = _video([first, first, second], name="rep")
+    _old_index(idir, path, [(40, 0), (41, 1)])
+    for _round in range(3):
+        rb.rebuild_faiss_index_from_videos()
+        assert captured["ids"] == [40, 41]
+        assert [md["heading_path"] for md in captured["meta"]] == ["H0", "H1"]
+        assert captured["chunks"] == ["Phần một.", "Phần hai."]
+        for md, text in zip(captured["meta"], captured["chunks"]):
+            assert vu.decode_frame(md["video"], md["frame_index"], md["qr_checksum"]) == text
+        _publish(idir, captured)
+
+
+def test_refused_pointer_keeps_identity_for_the_next_rebuild(env, monkeypatch):
+    vdir, idir, captured = env
+    path = _video([_fmt2("1", "Một.", 0, 2), _fmt2("2", "Hai.", 1, 2)], name="ref")
+    _old_index(idir, path, [(8, 0), (9, 1)])
+    real = rb.decode_frame
+    monkeypatch.setattr(rb, "decode_frame", lambda *_a: None)  # round 1: no pointer verified
+    rb.rebuild_faiss_index_from_videos()
+    assert captured["ids"] == [8, 9] and all("frame_index" not in md for md in captured["meta"])
+    _publish(idir, captured)
+    monkeypatch.setattr(rb, "decode_frame", real)
+    rb.rebuild_faiss_index_from_videos()
+    assert captured["ids"] == [8, 9]
+    assert [md["heading_path"] for md in captured["meta"]] == ["H0", "H1"]
+    assert [md.get("frame_index") for md in captured["meta"]] == [0, 1]
+
+
+def test_repeated_rebuilds_with_real_index_and_sqlite_publication(tmp_path, monkeypatch):
+    """No append stub: real raw-FAISS append, index.json and chunks.sqlite, three rebuilds."""
+    import numpy as np
+    import app.domains.vectorstore.chunk_text_store as cts
+    import app.domains.vectorstore.store as store
+    vdir, idir = tmp_path / "videos", tmp_path / "index"
+    vdir.mkdir()
+    idir.mkdir()
+    monkeypatch.delenv("SKIP_MODEL_LOAD", raising=False)
+    monkeypatch.setenv("USE_LC_VECTOR_STORE", "0")
+    monkeypatch.setattr(vu, "VIDEOS_DIR", str(vdir))
+    monkeypatch.setenv("VIDEO_DIR", str(vdir))
+    monkeypatch.setenv("INDEX_DIR", str(idir))
+    monkeypatch.setattr(store, "INDEX_DIR", idir)
+    monkeypatch.setattr(store, "INDEX_PATH", str(idir / "index.faiss"))
+    monkeypatch.setattr(store, "META_PATH", str(idir / "index.json"))
+
+    class _Enc:
+        def encode(self, texts, **_kw):
+            return np.array([[float(len(t)), 1.0] for t in texts], dtype="float32")
+    monkeypatch.setattr(store, "_require_embedding_model", lambda: _Enc())
+    cts.reset_cache()
+    try:
+        path = _video([_fmt2("1", "Phần một.", 0, 2), _fmt2("1", "Phần một.", 0, 2),
+                       _fmt2("2", "Phần hai.", 1, 2)], name="real")
+        store.append_to_index(["Phần một.", "Phần hai."], custom_metadata=[
+            {"video": path, "frame_index": i, "qr_frame": i, "source_id": "s1",
+             "source_stem": "real", "heading_path": f"H{i}"} for i in range(2)], ids=[40, 41])
+        for _round in range(3):
+            assert rb.rebuild_faiss_index_from_videos()["status"] == "ok"
+            meta = {k: v for k, v in store._load_meta().items() if k.isdigit()}
+            assert sorted(meta) == ["40", "41"]
+            assert [meta[k]["heading_path"] for k in ("40", "41")] == ["H0", "H1"]
+            assert dict(cts.iter_all()) == {40: "Phần một.", 41: "Phần hai."}
+            for k, text in (("40", "Phần một."), ("41", "Phần hai.")):
+                row = meta[k]
+                assert vu.decode_frame(row["video"], row["frame_index"], row["qr_checksum"]) == text
+    finally:
+        cts.reset_cache()

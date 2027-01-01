@@ -43,6 +43,12 @@
   nằm inline, đếm ở `num_pointers_refused`). `rebuild_exact` chỉ đúng với fmt=2, không vì khớp dòng cũ.
 - **Regression:** `tests/test_qr_rebuild_integrity.py` (14 test + 1 test chunker, QR thật + MP4 thật) và 5 test mới trong
   `tests/test_mindmap_input_collector.py`; cả 12 hỏng trên 9886d12.
+- **Lần 4 (Personal Dot, QR-PD-009):** dựng lại LẦN HAI trên chính kết quả lần một làm mất id 41 và
+  heading (ra [40, 42]): lần một đã ghi `frame_index` VẬT LÝ (đúng theo 008), nhưng `_load_old_rows`
+  lại dùng `frame_index` làm khoá ghép với frame LOGIC. Giờ mỗi dòng có `qr_frame` (danh tính logic,
+  ghi lúc ingest và giữ qua mọi lần rebuild, kể cả dòng không có con trỏ) tách khỏi `frame_index`
+  (con trỏ seek); dòng cũ chưa có `qr_frame` thì `frame_index` của ingest chính là frame logic.
+  Regression chạy 3 lần rebuild liên tiếp với append/index.json/chunks.sqlite THẬT (không stub).
 - **Lần 3 (lỗi mức trung bình, cùng review):**
   - `decode_frame` chỉ kiểm checksum của chính frame đọc được, nên video nén lại đổi fps (59/60 lần)
     hay lặp frame trả nội dung của chunk khác. Giờ index lưu `qr_checksum` của từng phần (ingest và

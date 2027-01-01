@@ -308,7 +308,8 @@ def process_and_store_chunks(chunks:list[str],video_name:str,timestamp:str,max_w
             raise ValueError(f"QR parts do not cover chunk {chunk_index} exactly")
 
     for i, e in enumerate(metadata_entries):
-        e["frame_index"] = i
+        e["frame_index"] = i  # physical seek pointer in the video just written
+        e["qr_frame"] = i     # logical identity (header `frame`), stable across rebuilds
 
     if not qr_frames:
         raise ValueError("No valid QR frames created")

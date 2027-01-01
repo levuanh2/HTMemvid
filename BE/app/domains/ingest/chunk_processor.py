@@ -148,33 +148,57 @@ def _split_for_qr(text: str, max_bytes: int) -> list[str]:
     return parts
 
 
+# OpenCV (cả QRCodeDetectorAruco lẫn QRCodeDetector) đọc hỏng nhiều mã QR phiên bản 21, kể
+# cả ảnh gốc chưa nén (đo: 7/40 và 5/8 hỏng; phiên bản 22 cùng nội dung: 40/40). Bỏ qua phiên
+# bản này, và đọc lại từng frame ngay khi tạo: frame không đọc lại được thì thử phiên bản lớn
+# hơn, vì một frame không đọc được làm cả lần dựng lại từ video bị từ chối.
+_UNREADABLE_QR_VERSIONS = frozenset({21})
+_QR_VERSION_RETRIES = 3
+
+
+def _render_qr(prefixed_text: str, version: Optional[int]):
+    qr = qrcode.QRCode(
+        version=version,
+        error_correction=constants.ERROR_CORRECT_L,
+        box_size=10,
+        border=4,
+    )
+    qr.add_data(prefixed_text)
+    qr.make(fit=version is None)
+    img = qr.make_image(fill_color="black", back_color="white")
+    resized_img = img.resize((768, 768))
+    frame = cv2.cvtColor(np.array(resized_img.convert("RGB")), cv2.COLOR_RGB2BGR)
+    return frame, qr.version
+
+
+def _frame_reads_back(frame, prefixed_text: str) -> bool:
+    _meta, expected = video_utils.parse_qr_payload(prefixed_text)
+    _m, body = video_utils._decode_frame_payload(frame, video_utils._detectors())
+    return body is not None and body == expected
+
+
 def _create_qr_frame(prefixed_text: str) -> Tuple[Optional[np.ndarray], bool]:
     """
     Tạo QR frame từ prefixed text. Trả về (frame, success).
     Thread-safe function để dùng với ThreadPoolExecutor.
+    success=True chỉ khi frame vừa tạo ĐỌC LẠI ĐƯỢC đúng nội dung.
     """
     try:
         prefixed_bytes = len(prefixed_text.encode('utf-8'))
         if prefixed_bytes > MAX_QR_CHARS:
             return None, False
-        
-        qr = qrcode.QRCode(
-            version=None,
-            error_correction=constants.ERROR_CORRECT_L,
-            box_size=10,
-            border=4,
-        )
-        qr.add_data(prefixed_text)
-        qr.make(fit=True)
-        
-        if hasattr(qr, 'version') and qr.version and qr.version > 40:
-            return None, False
-        
-        img = qr.make_image(fill_color="black", back_color="white")
-        target_size = (768, 768)
-        resized_img = img.resize(target_size)
-        frame = cv2.cvtColor(np.array(resized_img.convert("RGB")), cv2.COLOR_RGB2BGR)
-        return frame, True
+
+        frame, version = _render_qr(prefixed_text, None)
+        for _ in range(_QR_VERSION_RETRIES + 1):
+            if version is None or version > 40:
+                return None, False
+            if version not in _UNREADABLE_QR_VERSIONS and _frame_reads_back(frame, prefixed_text):
+                return frame, True
+            if version >= 40:
+                break
+            frame, version = _render_qr(prefixed_text, version + 1)
+        print(f"⚠️ QR frame not readable back (last version {version})")
+        return None, False
     except Exception as e:
         print(f"⚠️ QR creation failed: {e}")
         return None, False

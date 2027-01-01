@@ -1,0 +1,187 @@
+"""Review 01/01/2027 (four high-severity QR/mind-map defects), real QR frames and real MP4.
+
+1. mind map: covered in test_mindmap_input_collector.py (parts grouped by (stem, parent_id)).
+2. rebuild from video dropped source_id/source_stem/heading_path/frame_index and renumbered ids.
+3. a source deleted after a rebuild came back on the next rebuild (video kept), and deleting a
+   source left its text in chunks.sqlite.
+4. QR version 21 frames are often unreadable by OpenCV even uncompressed.
+Only append_to_index is stubbed in the rebuild tests.
+"""
+import json
+import random
+from pathlib import Path
+
+import pytest
+
+cv2 = pytest.importorskip("cv2")
+pytest.importorskip("qrcode")
+
+import app.domains.ingest.chunk_processor as cp  # noqa: E402
+import app.domains.ingest.video_utils as vu  # noqa: E402
+import app.scripts.rebuild_index_from_video as rb  # noqa: E402
+
+VI = ("Hệ thống MemVidX lưu tri thức dưới dạng video mã QR. Mỗi đoạn thành một khung hình. "
+      "Khi khôi phục, hệ thống đọc lại từng khung và kiểm tra mã băm. ")
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    import app.domains.vectorstore.chunk_text_store as cts
+    import app.domains.vectorstore.store as store
+    vdir, idir = tmp_path / "videos", tmp_path / "index"
+    vdir.mkdir()
+    idir.mkdir()
+    monkeypatch.setattr(vu, "VIDEOS_DIR", str(vdir))
+    monkeypatch.setattr(store, "_load_meta", lambda: {})
+    monkeypatch.setattr(store, "INDEX_DIR", idir)
+    monkeypatch.setenv("VIDEO_DIR", str(vdir))
+    monkeypatch.setenv("INDEX_DIR", str(idir))
+    cts.reset_cache()
+    captured = {}
+
+    def _fake_append(chunks, video_name, custom_metadata, batch_size, ids=None):
+        captured.update(chunks=list(chunks), meta=list(custom_metadata), ids=ids)
+    monkeypatch.setattr(rb, "append_to_index", _fake_append)
+    yield vdir, idir, captured
+    cts.reset_cache()
+
+
+def _ingest_like_rows(chunks, source_id="s1", filename="bai_giang.md", headings=None):
+    """process_and_store_chunks + the metadata ingest_graph.embed_index_node writes."""
+    video_name = filename.replace(".", "_")
+    path, entries = cp.process_and_store_chunks(chunks, video_name, "2027-01-01T00:00:00")
+    rows = {}
+    for cid, e in enumerate(entries):
+        rows[str(cid)] = {
+            "parent_id": e["parent_id"], "sub_order": e["sub_order"], "total_parts": e["total_parts"],
+            "is_subchunk": e["is_subchunk"], "source_stem": "bai_giang_md", "source_id": source_id,
+            "video": path, "frame_index": e["frame_index"], "category": "general",
+            "heading_path": (headings or {}).get(e["chunk_index"], f"H{e['chunk_index']}"),
+        }
+    return path, entries, rows
+
+
+def test_rebuild_keeps_chunk_ids_and_metadata_from_existing_index(env):
+    vdir, idir, captured = env
+    chunks = ["Đoạn ngắn một.", VI * 30, "Đoạn ngắn cuối."]  # middle chunk splits into parts
+    path, entries, rows = _ingest_like_rows(chunks)
+    # Ids from an index that has seen earlier deletions (not 0..n-1).
+    rows = {str(int(k) + 40): v for k, v in rows.items()}
+    (idir / "index.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+
+    out = rb.rebuild_faiss_index_from_videos()
+
+    assert out["status"] == "ok" and out["num_restored_ids"] == len(entries)
+    assert captured["ids"] == [int(k) for k in rows]
+    assert captured["chunks"] == [e["text"] for e in entries]
+    for md, (k, row) in zip(captured["meta"], rows.items()):
+        for field in ("source_id", "source_stem", "heading_path", "frame_index", "parent_id", "category"):
+            assert md[field] == row[field], field
+        assert Path(md["video"]).name == Path(path).name and Path(md["video"]).is_file()
+
+
+def test_rebuild_without_index_points_to_real_video_and_registry_identity(env):
+    vdir, idir, captured = env
+    path, _entries, _rows = _ingest_like_rows(["Một đoạn.", "Hai đoạn."])
+    (idir / "source_registry.json").write_text(json.dumps(
+        {"s1": {"source_stem": "bai_giang_md", "filename": "bai_giang.md", "user_id": "u"}}))
+
+    rb.rebuild_faiss_index_from_videos()
+
+    for md in captured["meta"]:
+        assert md["video"] == str(vdir / Path(path).name)
+        assert md["source_id"] == "s1" and md["source_stem"] == "bai_giang_md"
+        assert "frame_index" not in md  # merged rows keep their text inline
+
+
+def test_rebuild_drops_stale_chunk_texts(env):
+    import app.domains.vectorstore.chunk_text_store as cts
+    vdir, idir, captured = env
+    _path, entries, rows = _ingest_like_rows(["Một.", "Hai."])
+    (idir / "index.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    cts.put_many([(0, "Một."), (1, "Hai."), (7, "văn bản của tài liệu đã xoá")])
+
+    rb.rebuild_faiss_index_from_videos()
+
+    assert dict(cts.iter_all()) == {0: "Một.", 1: "Hai."}
+
+
+def test_delete_chunks_by_source_removes_chunk_texts(tmp_path, monkeypatch):
+    import app.domains.vectorstore.chunk_text_store as cts
+    import app.domains.vectorstore.store as store
+    monkeypatch.setenv("SKIP_MODEL_LOAD", "1")
+    monkeypatch.setattr(store, "INDEX_DIR", tmp_path)
+    monkeypatch.setattr(store, "META_PATH", str(tmp_path / "index.json"))
+    monkeypatch.setattr(store, "INDEX_PATH", str(tmp_path / "index.faiss"))
+    cts.reset_cache()
+    (tmp_path / "index.json").write_text(json.dumps({
+        "0": {"video": "a_md_20270101_000000.mp4", "frame_index": 0},
+        "1": {"video": "b_md_20270101_000000.mp4", "frame_index": 0},
+    }))
+    cts.put_many([(0, "bí mật của a"), (1, "nội dung b")])
+    try:
+        assert store.delete_chunks_by_source("a_md") == 1
+        assert dict(cts.iter_all()) == {1: "nội dung b"}
+    finally:
+        cts.reset_cache()
+
+
+def test_delete_source_after_legacy_rebuild_removes_the_video(client, tmp_path, monkeypatch):
+    import app.main as be_main
+    vdir = tmp_path / "videos"
+    vdir.mkdir()
+    (vdir / "bai_md_20270101_000000.mp4").write_bytes(b"x" * 2048)
+    (vdir / "bai2_md_20270101_000000.mp4").write_bytes(b"x" * 2048)
+    meta_path = tmp_path / "index.json"
+    # Row shape written by the old rebuild: `video` is the document name, not the mp4 path.
+    meta_path.write_text(json.dumps({"0": {"video": "bai_md", "text": "t", "parent_id": "0"}}))
+    monkeypatch.setattr(be_main, "INDEX_META_JSON_PATH", meta_path)
+    monkeypatch.setattr(be_main, "VIDEOS_DIR", str(vdir))
+    monkeypatch.setattr(be_main, "delete_source_from_index", lambda name: None)
+
+    r = client.post("/delete-source", json={"video": "bai.md"})
+
+    assert r.status_code == 200
+    assert sorted(p.name for p in vdir.iterdir()) == ["bai2_md_20270101_000000.mp4"]
+
+
+def _payload_for_version(version):
+    import qrcode
+    rnd = random.Random(version)
+    words = VI.split()
+    for n in range(700, 1000, 3):
+        s = ""
+        while len(s.encode()) < n:
+            s += rnd.choice(words) + " "
+        text = s.encode()[:n].decode("utf-8", "ignore")
+        payload = cp._make_metadata_string("1", 1, 1, "doc", "ts", vu.qr_checksum(text)) + " " + text
+        q = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_L, box_size=10, border=4)
+        q.add_data(payload)
+        q.make(fit=True)
+        if q.version == version:
+            return payload, text
+    raise AssertionError("no payload for version")
+
+
+def test_qr_frame_never_uses_version_21_and_reads_back():
+    payload, text = _payload_for_version(21)
+    frame, ok = cp._create_qr_frame(payload)
+    assert ok
+    _meta, body = vu._decode_frame_payload(frame, vu._detectors())
+    assert body == text
+
+
+def test_paragraphs_in_the_version_21_range_survive_mp4(env):
+    vdir, _idir, _captured = env
+    rnd = random.Random(21)
+    words = VI.split()
+    chunks = []
+    for _ in range(24):  # text sizes whose payload lands in QR version 21
+        n = rnd.randint(690, 760)
+        s = ""
+        while len(s.encode()) < n:
+            s += rnd.choice(words) + " "
+        chunks.append(s.encode()[:n].decode("utf-8", "ignore"))
+    path, entries = cp.process_and_store_chunks(chunks, "v21", "2027-01-01T00:00:00")
+    decoded = vu.decode_video_qr_payloads(path)
+    assert [b for _i, _m, b in decoded] == [e["text"] for e in entries]

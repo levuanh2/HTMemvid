@@ -1,5 +1,52 @@
 # Known Issues
 
+## (ĐÃ SỬA 2027-01-01, review) Sơ đồ tư duy mất mục; dựng lại từ video mất metadata; tài liệu đã xoá sống lại; QR phiên bản 21 không đọc được
+
+- **Triệu chứng (chạy thật qua app, tài liệu Markdown tiếng Việt):**
+  1. `CHUNK_SIZE=3000`: mục "1.4" biến mất khỏi sơ đồ tư duy, nội dung của nó nằm dưới "1.2"; phần
+     đầu của "1.2" mất tiêu đề và bị đẩy xuống cuối. Có cả trên `main`.
+  2. Sau `/rebuild-index`, mỗi dòng index chỉ còn `video/parent_id/text`; mất `source_id`,
+     `source_stem`, `heading_path`, `frame_index`, metadata tài liệu; chunk_id bị đánh lại (11 → 7),
+     nên `chunk_refs` của sơ đồ/tóm tắt/Memory Tree đã lưu trỏ sang đoạn khác, sơ đồ sau rebuild mất
+     hết tiêu đề mục, và phạm vi chủ sở hữu (`OwnerGrant.allows_chunk`) loại mọi dòng.
+  3. Rebuild → `/delete-source` → rebuild: tài liệu đã xoá quay lại đủ 12 đoạn. Xoá tài liệu cũng để
+     nguyên văn bản trong `chunks.sqlite`.
+  4. 40 đoạn tiếng Việt độ dài ngẫu nhiên: 1 đoạn 764 byte không đọc lại được (ngay cả video chưa
+     nén lại) → rebuild từ chối cả tài liệu.
+- **Root cause:**
+  1. `input_collector` tra `parent_id` như một KHOÁ CHUNK, nhưng `chunk_processor` ghi `parent_id` là
+     số thứ tự QR và đánh `is_subchunk=True` cho MỌI phần → nhóm nào cũng "mồ côi", và khi số thứ tự
+     trùng khoá của một chunk khác thì bị gộp nhầm vào chunk đó. Test cũ dựng dữ liệu sai dạng.
+  2. Header QR chỉ mang văn bản + thứ tự; rebuild bỏ index cũ rồi dựng dòng mới chỉ từ header.
+  3. Rebuild ghi `video` = tên tài liệu (không phải đường dẫn mp4) → `/delete-source` (FE dùng đường
+     này vì `/list-indexed` không trả `source_id`) không tìm thấy file để xoá. `chunk_text_store`
+     không có hàm xoá.
+  4. OpenCV (Aruco và mặc định) đọc hỏng nhiều mã QR phiên bản 21 (đo: 7/40, 5/8 hỏng trên ảnh gốc;
+     phiên bản 22 cùng nội dung 40/40). Ingest không đọc lại frame vừa tạo.
+- **Fix (nhánh review/fix-4-high, trên claude/nckh-qr-complete 9886d12):**
+  1. Gom phần theo `(source_stem, parent_id)`, đặt ở vị trí phần đầu, lấy heading của phần đầu, ghép
+     không thêm ký tự (chỉ thêm một dấu cách cho phần kiểu cũ đã strip sau dấu câu).
+  2. Rebuild đọc index cũ trước khi xoá, ghép theo (tên file video, frame): khôi phục TỪNG PHẦN với
+     đúng chunk_id + metadata cũ (`append_to_index(ids=...)`). Không có index cũ thì dòng gộp mang
+     đường dẫn video thật và `source_id/source_stem` từ registry khi khớp đúng một nguồn. Sau rebuild
+     xoá các dòng `chunks.sqlite` không còn trong index.
+  3. `delete_chunks_by_source` / `delete_source_from_index` xoá luôn text trong `chunks.sqlite`
+     (`chunk_text_store.delete_many`). `/delete-source`: nếu đường dẫn đã lưu không phải file (index do
+     rebuild cũ ghi), xoá video theo canonical stem CHÍNH XÁC như `DELETE /sources/<id>`.
+  4. `_create_qr_frame` bỏ phiên bản 21 và ĐỌC LẠI frame vừa tạo; không đọc được thì thử phiên bản lớn
+     hơn (tối đa 3 lần), vẫn không được thì frame thất bại → ingest thất bại (QR-PD-005). Ingest chậm
+     hơn khoảng 30–50% ở bước tạo QR.
+- **Regression:** `tests/test_qr_rebuild_integrity.py` (7 test, QR thật + MP4 thật) và 5 test mới trong
+  `tests/test_mindmap_input_collector.py`; cả 12 hỏng trên 9886d12.
+- **Chưa sửa:** header QR vẫn không mang `source_id`/heading, nên khi MẤT HẲN index cũ, heading và
+  chunk_id không khôi phục được (metadata lấy từ registry nếu có). `decode_frame` chưa so `frame=` trong
+  header với frame được hỏi (video nén lại đổi fps → đọc nhầm đoạn). Hai lần ingest cùng tên trong
+  cùng một giây vẫn ghi đè video. Kho LangChain (`index.pkl`) không được rebuild dọn.
+- **Prevention:** test cho dữ liệu dẫn xuất phải dựng bằng CHÍNH hàm ghi thật (chunk_processor,
+  ingest_graph), không tự bịa dạng dữ liệu. Mọi đường "khôi phục" phải kiểm cả metadata và định danh,
+  không chỉ văn bản. Mọi đường xoá phải liệt kê đủ các kho giữ cùng dữ liệu (index, sqlite, video,
+  registry, memory tree, sơ đồ đã lưu).
+
 ## (ĐÃ SỬA 2027-01-01) Video QR: dựng lại coi tài liệu thiếu phần là đủ; dòng dài bị mất lặng lẽ khi mã hoá
 
 - **Triệu chứng (Personal Dot, QR-PD-004/-005, tái hiện bằng test):** (004) video chỉ còn phần 1/3 và

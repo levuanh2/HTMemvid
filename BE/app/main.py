@@ -2971,14 +2971,21 @@ def delete_source():
             print("cache invalidate failed:", e)
 
         # Xóa file video vật lý CHÍNH XÁC theo path đã lưu (KHÔNG glob).
+        exact_deleted = 0
         for stored in stored_names:
             for cand in {stored, os.path.join(VIDEOS_DIR, os.path.basename(stored or ''))}:
                 try:
                     pf = Path(cand)
                     if cand and pf.is_file():
                         pf.unlink()
+                        exact_deleted += 1
                 except Exception as e:
                     print("Could not delete video file:", cand, e)
+        # Index dựng lại bằng bản cũ của rebuild ghi `video` = tên tài liệu, không phải đường
+        # dẫn mp4 → không file nào khớp, video ở lại và lần dựng lại sau làm tài liệu đã xoá
+        # sống lại. Khi đó xoá theo canonical stem CHÍNH XÁC (cùng quy tắc DELETE /sources).
+        if not exact_deleted:
+            _delete_videos("", target_stem)
 
         # Dọn registry: bỏ entry cùng canonical stem (+ xóa file input gốc).
         try:

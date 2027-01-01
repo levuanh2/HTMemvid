@@ -25,7 +25,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("INDEX_DIR", str(tmp_path / "index"))
     captured = {}
 
-    def _fake_append(chunks, video_name, custom_metadata, batch_size):
+    def _fake_append(chunks, video_name, custom_metadata, batch_size, ids=None):
         captured["chunks"] = list(chunks)
         captured["meta"] = list(custom_metadata)
     monkeypatch.setattr(rb, "append_to_index", _fake_append)

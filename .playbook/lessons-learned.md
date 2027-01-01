@@ -1,5 +1,18 @@
 # Lessons Learned
 
+
+## 2027-01-01 — Review độc lập QR + sơ đồ tư duy: lỗi nằm ở CHỖ NỐI, không ở bộ mã hoá
+
+- Bộ mã hoá/giải mã QR đã có test tốt, nhưng cả 4 lỗi mức cao nằm ở chỗ video QR nối với phần còn lại:
+  sơ đồ tư duy đọc metadata của phần QR, rebuild ghi lại index, xoá tài liệu, phạm vi chủ sở hữu.
+- Cách tìm ra: chạy CẢ VÒNG qua Flask test client với model embedding thật (upload → ingest → sơ đồ →
+  rebuild → xoá → rebuild), rồi so metadata/chunk_id trước và sau. Bộ test 600+ ca chạy với
+  `SKIP_MODEL_LOAD=1` và stub `append_to_index` nên không thấy.
+- Quét tham số theo từng giá trị (phiên bản QR 5..35) thay vì vài kích thước mẫu: lỗi phiên bản 21 chỉ
+  lộ khi quét dày.
+- Cài mới `BE/requirements.txt` kéo transformers quá mới làm tắt torch 2.5.1 (PR #32 ghim 5.18.0);
+  test không bắt được vì không nạp model.
+
 ## 2026-07-18 — Optimization wave PR#1–PR#8/#9 lessons
 
 Đợt tối ưu 8 PR (observability → SQLite reliability → FE delivery → LLM lanes →

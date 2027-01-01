@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 from collections import defaultdict
@@ -6,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.domains.vectorstore.store import append_to_index
 from app.domains.ingest.video_utils import decode_video_qr_payloads, parse_qr_payload, qr_checksum
+from shared.source_id import canonical_source_stem
 
 
 def _parse_qr_text(decoded_text: str) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
@@ -43,6 +45,46 @@ def _order_to_tuple(order_raw: Optional[str], fallback_rank: int) -> Tuple[int, 
         return (a, b, fallback_rank)
     except Exception:
         return (10**9, 0, fallback_rank)
+
+
+def _load_old_rows(index_json: Path) -> Tuple[Dict[Tuple[str, int], Tuple[int, Dict[str, Any]]], List[int]]:
+    """(tên file video, frame) -> (chunk_id, metadata) của index hiện có, và mọi chunk_id cũ.
+
+    Dựng lại từ video chỉ khôi phục được VĂN BẢN; source_id, source_stem, heading_path, metadata
+    tài liệu và chính chunk_id nằm ở index. Khi index cũ còn, ghép theo (video, frame) để giữ
+    nguyên chúng; không thì sơ đồ tư duy / tóm tắt / Memory Tree đã lưu trỏ nhầm đoạn và
+    phạm vi chủ sở hữu loại mọi dòng (thiếu source_id)."""
+    rows: Dict[Tuple[str, int], Tuple[int, Dict[str, Any]]] = {}
+    ids: List[int] = []
+    if not index_json.exists():
+        return rows, ids
+    try:
+        meta = json.loads(index_json.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return rows, ids
+    for k, v in meta.items():
+        if not (isinstance(k, str) and k.isdigit() and isinstance(v, dict)):
+            continue
+        ids.append(int(k))
+        video, frame = v.get("video"), v.get("frame_index")
+        if isinstance(video, str) and video and isinstance(frame, int) and frame >= 0:
+            rows[(Path(video.replace("\\", "/")).name, frame)] = (int(k), v)
+    return rows, ids
+
+
+def _registry_identity(index_dir: Path, video_file: str) -> Dict[str, str]:
+    """source_id/source_stem của video khi registry có ĐÚNG MỘT nguồn cùng canonical stem."""
+    try:
+        reg = json.loads((index_dir / "source_registry.json").read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return {}
+    stem = canonical_source_stem(video_file)
+    hits = [(sid, info) for sid, info in reg.items() if isinstance(info, dict) and
+            canonical_source_stem(info.get("source_stem") or info.get("filename") or "") == stem]
+    if len(hits) != 1:
+        return {}
+    sid, info = hits[0]
+    return {"source_id": str(sid), "source_stem": canonical_source_stem(info.get("source_stem") or info.get("filename") or "")}
 
 
 class IncompleteRebuildError(RuntimeError):
@@ -142,6 +184,8 @@ def rebuild_faiss_index_from_videos(
     print(f"[REBUILD] found videos: {num_videos} in {video_dir}")
     _report(0, {"num_videos": num_videos})
 
+    old_rows, old_ids = _load_old_rows(index_json)
+
     # Backup old index for safety
     if index_faiss.exists():
         shutil.copy2(index_faiss, backup_faiss)
@@ -203,6 +247,8 @@ def rebuild_faiss_index_from_videos(
                         continue
 
                 order_tuple = _order_to_tuple(order_raw, fallback_rank=rank)
+                pos = _int_or_none(meta.get("frame"))
+                meta = {**meta, "_pos": pos if pos is not None and pos >= 0 else _frame_index}
                 grouped[(v.name, parent_id)].append((order_tuple, chunk_text, video_name, meta))
                 used_count += 1
             
@@ -224,6 +270,7 @@ def rebuild_faiss_index_from_videos(
                 return 10**18
 
         completeness: Dict[str, int] = {"complete": 0, "unverified": 0, "incomplete": 0}
+        restored_ids: List[Optional[int]] = []
         incomplete: List[Dict[str, str]] = []
         for key in sorted(grouped.keys(), key=lambda k: (k[0], _parent_sort_key(k[1]))):
             vid_file, parent_id = key
@@ -237,35 +284,42 @@ def rebuild_faiss_index_from_videos(
                 incomplete.append({"video": vid_file, "parent": str(parent_id), "reason": reason or ""})
                 continue
             exact = state == "complete" and parts[0][3].get("fmt") == "2"
+            # Một phần mỗi order (trùng y hệt do nén lại bị bỏ; trùng khác nội dung đã bị từ chối).
+            uniq: List[Tuple[str, Dict[str, str]]] = []
+            seen_orders = set()
+            for _o, t, _v, m in parts:
+                ok = str(m.get("order"))
+                if ok in seen_orders:
+                    continue
+                seen_orders.add(ok)
+                uniq.append((t, m))
+            video_path = str(video_dir / vid_file)
+            olds = [old_rows.get((vid_file, m.get("_pos"))) for _t, m in uniq]
+            if all(olds) and len({o[0] for o in olds}) == len(olds):
+                # Index cũ còn: khôi phục TỪNG PHẦN với đúng chunk_id và metadata cũ.
+                for (t, m), (cid, row) in zip(uniq, olds):
+                    md = {k: vv for k, vv in row.items() if k not in ("text", "embedding")}
+                    md.update({"video": video_path, "frame_index": int(m["_pos"]),
+                               "rebuild_completeness": state, "rebuild_exact": True})
+                    reconstructed.append(t)
+                    custom_metadata.append(md)
+                    restored_ids.append(cid)
+                continue
             if exact:
-                # fmt=2 parts are a lossless split: join exactly, dedupe identical repeats.
-                by_order: Dict[int, str] = {}
-                for _o, t, _v, m in parts:
-                    by_order.setdefault(int(m["order"]), t)
-                merged_text = "".join(by_order[i] for i in sorted(by_order))
+                # fmt=2 parts are a lossless split: join exactly.
+                merged_text = "".join(t for t, _m in sorted(uniq, key=lambda x: int(x[1]["order"])))
             else:
-                # QR-PD-006: a frame repeated by transcoding (same declared order, same
-                # verified text) must not repeat content. _check_parent already refused
-                # conflicting duplicates; for unverified legacy parts, dedupe on
-                # (order, text) so only exact repeats collapse.
-                texts: List[str] = []
-                seen_parts = set()
-                for _o, t, _v, m in parts:
-                    key = (str(m.get("order")), t)
-                    if key in seen_parts:
-                        continue
-                    seen_parts.add(key)
-                    if t and str(t).strip():
-                        texts.append(t.strip())
+                texts = [t.strip() for t, _m in uniq if t and str(t).strip()]
                 merged_text = "\n\n".join(texts).strip()
             if not merged_text.strip():
                 continue
 
-            # Use first video_name found for filtering
-            video_name = parts[0][2]
             reconstructed.append(merged_text)
             custom_metadata.append({
-                "video": video_name,
+                # Đường dẫn video THẬT (không phải tên tài liệu), để xoá tài liệu xoá được cả
+                # video; nếu không, lần dựng lại sau tài liệu đã xoá sống lại.
+                "video": video_path,
+                **_registry_identity(index_dir, vid_file),
                 # Preserve stable ordering cues for Memory Tree sorting
                 "parent_id": str(parent_id),
                 "sub_order": 1,
@@ -274,6 +328,7 @@ def rebuild_faiss_index_from_videos(
                 "rebuild_completeness": state,
                 "rebuild_exact": exact,
             })
+            restored_ids.append(None)
 
         report = {
             "num_complete": completeness["complete"],
@@ -302,12 +357,25 @@ def rebuild_faiss_index_from_videos(
 
         # Rebuild FAISS from reconstructed chunks (video name per chunk via custom_metadata['video'])
         _report(90)
+        next_id = max([i for i in restored_ids if i is not None] + old_ids + [-1]) + 1
+        ids: List[int] = []
+        for cid in restored_ids:
+            if cid is None:
+                cid, next_id = next_id, next_id + 1
+            ids.append(cid)
         append_to_index(
             chunks=reconstructed,
             video_name="__rebuild_from_video__",
             custom_metadata=custom_metadata,
             batch_size=32,
+            ids=ids,
         )
+        # chunks.sqlite is derived: drop texts of ids that are no longer in the index.
+        try:
+            import app.domains.vectorstore.chunk_text_store as chunk_text_store
+            chunk_text_store.delete_except(ids)
+        except Exception as exc:
+            print(f"[REBUILD] chunk text cleanup failed err={exc}")
 
         print("[REBUILD] completed successfully")
         _report(100, {"num_chunks": len(reconstructed)})
@@ -315,6 +383,7 @@ def rebuild_faiss_index_from_videos(
             "status": "partial" if partial else "ok",
             "num_chunks": len(reconstructed),
             "num_videos": num_videos,
+            "num_restored_ids": sum(1 for i in restored_ids if i is not None),
             **report,
         }
     except Exception as exc:

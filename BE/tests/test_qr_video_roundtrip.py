@@ -72,8 +72,9 @@ def test_decode_frame_random_access_matches(video_env):
 def test_tampered_payload_rejected_on_real_frame(video_env):
     text = "nội dung đúng"
     bad = cp._make_metadata_string("1", 1, 1, "d", "t", cp._compute_checksum("nội dung khác")) + " " + text
-    frame, ok = cp._create_qr_frame(bad)
-    assert ok
+    # _create_qr_frame đọc lại frame vừa tạo, nên từ chối luôn payload sai checksum.
+    assert cp._create_qr_frame(bad) == (None, False)
+    frame, _version = cp._render_qr(bad, None)
     path = vu.save_qr_frames_to_video([frame], prefix="tamper")
     assert vu.decode_video_qr(path) == []
     assert vu.decode_frame(path, 0) is None
@@ -88,7 +89,7 @@ def test_rebuild_from_video_reconstructs_chunks(video_env, tmp_path, monkeypatch
     monkeypatch.setenv("INDEX_DIR", str(tmp_path / "index"))
     captured = {}
 
-    def _fake_append(chunks, video_name, custom_metadata, batch_size):
+    def _fake_append(chunks, video_name, custom_metadata, batch_size, ids=None):
         captured["chunks"] = chunks
         captured["meta"] = custom_metadata
 

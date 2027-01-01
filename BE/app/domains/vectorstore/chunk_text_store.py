@@ -70,6 +70,33 @@ def put_many(items: list[tuple[int, str]]) -> None:
         conn.commit()
 
 
+def delete_many(ids: Iterable[int]) -> int:
+    """Xoá text của các chunk đã bị xoá khỏi index. Không có bước này thì "xoá tài liệu"
+    vẫn để nguyên văn bản trên đĩa trong chunks.sqlite, và id được dùng lại có thể đọc nhầm."""
+    rows = [(int(cid),) for cid in ids]
+    if not rows:
+        return 0
+    conn = _get_conn()
+    with _lock:
+        cur = conn.executemany("DELETE FROM chunks WHERE chunk_id=?", rows)
+        conn.commit()
+        _decode_cache.clear()
+        return cur.rowcount if cur.rowcount is not None else 0
+
+
+def delete_except(keep_ids: Iterable[int]) -> int:
+    """Xoá mọi dòng có chunk_id KHÔNG thuộc keep_ids (dọn sau khi dựng lại index)."""
+    keep = {int(c) for c in keep_ids}
+    conn = _get_conn()
+    with _lock:
+        ids = [r[0] for r in conn.execute("SELECT chunk_id FROM chunks").fetchall() if int(r[0]) not in keep]
+        if ids:
+            conn.executemany("DELETE FROM chunks WHERE chunk_id=?", [(i,) for i in ids])
+            conn.commit()
+        _decode_cache.clear()
+        return len(ids)
+
+
 def _from_sqlite(chunk_id: int) -> Optional[str]:
     conn = _get_conn()
     row = conn.execute("SELECT text FROM chunks WHERE chunk_id=?", (int(chunk_id),)).fetchone()

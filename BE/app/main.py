@@ -1581,6 +1581,20 @@ from app.domains.retrieval.hybrid import HybridRetriever as _HybridRetriever  # 
 # Composition root: the only place that knows the concrete retriever (StudyMap d8b3e0d2).
 RETRIEVER = _HybridRetriever(index_path=INDEX_FAISS_PATH, meta_path=INDEX_META_JSON_PATH)
 
+# Slice 6b part 2: every request gets its own retriever. With auth enforced it is an
+# OwnerScopedRetriever bound to a fresh owner grant (vector, BM25, QR text and Memory
+# Tree evidence). RETRIEVER above serves only the benchmark-only whole-corpus mode
+# (QUERY_LEGACY_WHOLE_CORPUS=1 with auth off); otherwise the request is refused.
+from app.domains.retrieval.request_retriever import RequestRetrieverFactory as _ReqRetrieverFactory  # noqa: E402
+from app.domains.memory.tree import (  # noqa: E402
+    find_memory_candidates as _find_memory_candidates,
+    answer_from_memory_candidates as _answer_from_memory_candidates,
+)
+
+REQUEST_RETRIEVERS = _ReqRetrieverFactory(
+    registry_path=SOURCE_REGISTRY_PATH, index_dir=INDEX_DIR, video_root=Path(VIDEOS_DIR),
+    legacy_retriever=RETRIEVER)
+
 _graphs = _build_graphs(
     data_dir=DATA_DIR,
     index_meta_path=INDEX_META_JSON_PATH,
@@ -1600,6 +1614,9 @@ _graphs = _build_graphs(
     query_with_memory_tree=query_with_memory_tree,
     query_da_huy=_query_da_huy,
     retriever=RETRIEVER,
+    find_memory_candidates=_find_memory_candidates,
+    answer_from_memory=_answer_from_memory_candidates,
+    query_deps={"retriever_for_state": REQUEST_RETRIEVERS.for_state},
     collect_mindmap_input=collect_mindmap_input,
     mindmap_pipeline=_get_mindmap_pipeline(),
     persist_mindmap=mindmap_store.save_record,

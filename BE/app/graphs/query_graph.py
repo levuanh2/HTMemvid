@@ -21,6 +21,7 @@ from app.graphs.rag_adapters import HybridRetrieverAdapter, LegacyRerankerAdapte
 from app.graphs import evidence_gate as _evidence_gate
 from app.graphs import evidence_parity as _evidence_parity
 from app.domains.auth import query_scope as _query_scope
+from app.domains.vectorstore.allowlist import AllowlistError
 from app.graphs.sqlite_checkpointer import sqlite_saver_from_path
 from app.graphs.state import QueryState
 from app.domains.cache import llm_cache
@@ -203,6 +204,10 @@ def build_query_graph(
     # S5: server-side policy and dedicated public-store seam (not wired in production).
     public_scope_required: Callable[[], bool] | bool | None = None,
     public_retriever: PublicRetriever | None = None,
+    # Slice 6b part 2: per-request retriever from the request's verified scope
+    # (OwnerScopedRetriever bound to a fresh owner grant, or the legacy retriever only in
+    # the benchmark-only whole-corpus mode). None keeps the single `retriever` (tests).
+    retriever_for_state: Callable[..., Any] | None = None,
 ) -> Any:
     """
     LangGraph Query pipeline:
@@ -403,6 +408,12 @@ def build_query_graph(
         no scope enforced). Independent of RAG_EVIDENCE_SET / RAG_EVIDENCE_GATE."""
         return _query_scope.evidence_scope_violations(state, stems, auth_required=_auth_required(),
                                                       public_scope_required=_public_required())
+
+    def _request_retriever(state: dict):
+        """The retriever for THIS request. Raises when no retriever may serve it."""
+        if retriever_for_state is None:
+            return retriever
+        return retriever_for_state(state, auth_required=_auth_required())
 
     def _evidence_scope_rejected(state: dict, node: str, count: int, ms: float) -> dict:
         """Fail closed like CheckSources: same INVALID_SCOPE payload and 403, nothing
@@ -644,13 +655,40 @@ def build_query_graph(
 
             mem_result = None
             route_info: dict = {}
-            if find_memory_candidates is not None and answer_from_memory is not None:
+            two_phase = find_memory_candidates is not None and answer_from_memory is not None
+            mem_kwargs: dict = {}
+            if two_phase and retriever_for_state is not None:
+                try:
+                    mem_retriever = _request_retriever(state)
+                except Exception:
+                    # No retriever may serve this request: no memory read at all; the
+                    # retrieve node refuses the request with the same scope check.
+                    return {**state, "progress": 15, "current_node": "RetrieveMemory", "error": None}
+                if getattr(mem_retriever, "owner_bound", False):
+                    mem_kwargs = {"retriever": mem_retriever}
+                else:
+                    # Benchmark-only whole-corpus mode: keep the one-shot legacy adapter.
+                    two_phase = False
+            job_id_for_cancel = state.get("job_id")
+
+            def _mem_cancelled() -> bool:
+                if da_huy is None or not job_id_for_cancel:
+                    return False
+                try:
+                    return bool(da_huy(job_id_for_cancel))
+                except Exception:
+                    return False
+
+            if two_phase and mem_kwargs:
+                mem_kwargs["cancel_cb"] = _mem_cancelled
+            if two_phase:
                 # Pha 1 (embedding + FAISS, không LLM) dưới hạn giờ. Quá hạn ở đây chưa có
                 # lượt sinh nào bị bỏ rơi, nên hybrid phía sau không sinh trùng.
                 try:
                     cand = run_with_timeout(
                         lambda: find_memory_candidates(
-                            state["q"], selected_sources=state.get("selected_sources") or []),
+                            state["q"], selected_sources=state.get("selected_sources") or [],
+                            **mem_kwargs),
                         MEMORY_TREE_TIMEOUT, propagate_ctx=True)
                 except TimeoutError:
                     log_sink(state["job_id"], "RetrieveMemory", "timeout", t.ms(),
@@ -688,7 +726,7 @@ def build_query_graph(
                         # timeout riêng). Lỗi ở đây rơi xuống except cuối node -> hybrid.
                         mem_result = _call_with_usage(
                             answer_from_memory, state["q"], cand,
-                            state=state, attempt_id="query-memory-answer:0")
+                            state=state, attempt_id="query-memory-answer:0", **mem_kwargs)
             else:
                 if _evidence_gate.enabled():
                     # The one-shot legacy Memory adapter cannot be checked before generation.
@@ -752,6 +790,14 @@ def build_query_graph(
             cache_scope = state.get("cache_scope") or "public"  # Phase E: user-scoped retrieval cache
             _ret_versions: list = []  # PR-R3-06: the version this retrieval read
 
+            req_retriever = None
+            if not _public_mode(state):
+                try:
+                    req_retriever = _request_retriever(state)
+                except Exception:
+                    return _evidence_scope_rejected(state, "RetrieveFAISS", 1, t.ms())
+            owner_bound = bool(getattr(req_retriever, "owner_bound", False))
+
             def _do_hybrid_retrieve():
                 # Tier 3: retrieval cache (Redis, fail-open) — key theo retrieve_q tại
                 # thời điểm gọi nên đúng cả khi CRAG/rewrite đổi câu hỏi. Xem docs/SEMANTIC_CACHE_SPEC.md.
@@ -770,9 +816,11 @@ def build_query_graph(
                 )
                 if cached is not None:
                     return cached
-                if USE_LC_ENSEMBLE:
+                if USE_LC_ENSEMBLE and not owner_bound:
+                    # The LC ensemble reads the legacy corpus index; an owner-bound request
+                    # retrieves only through its OwnerScopedRetriever.
                     out = hybrid_retrieve_with_ensemble(
-                        retriever,
+                        req_retriever,
                         retrieve_q,
                         selected_sources=selected_sources,
                         top_k=RETRIEVE_TOP_K,
@@ -780,7 +828,7 @@ def build_query_graph(
                         language=f_language,
                     )
                 else:
-                    out = retriever.retrieve(
+                    out = req_retriever.retrieve(
                         retrieve_q,
                         selected_sources=selected_sources,
                         top_k=RETRIEVE_TOP_K,
@@ -820,7 +868,11 @@ def build_query_graph(
                 if public_refs is None:
                     return _evidence_scope_rejected(state, "RetrieveFAISS", 1, t.ms())
             else:
-                retrieved = _do_hybrid_retrieve()
+                try:
+                    retrieved = _do_hybrid_retrieve()
+                except AllowlistError:
+                    # Grant, registry or index changed under the request: fail closed.
+                    return _evidence_scope_rejected(state, "RetrieveFAISS", 1, t.ms())
             # EVIDENCE-CONSUMER-01: a retriever (or a retrieval-cache entry) that ignored the
             # scope must not reach ContextBuilder / GenerateAnswer, whatever the evidence flags.
             _bad = _out_of_scope_evidence(state, [getattr(c, "video_stem", None) for c in retrieved or []])

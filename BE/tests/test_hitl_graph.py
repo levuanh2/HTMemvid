@@ -82,7 +82,10 @@ def test_hitl_reject_is_not_cached_and_identical_query_regenerates(monkeypatch):
 def test_hitl_reviews_cached_answer_before_finalize(monkeypatch):
     base_env(monkeypatch, HITL_ENABLED="1")
     g, cache = build()
-    cache["ck::public::q"] = {"payload": {"answer": "cached answer"}, "status": 200}
+    # S6B-PD-003: only entries with complete display evidence are served from cache.
+    cache["ck::public::q"] = {"payload": {"answer": "cached answer", "sources": ["doc"],
+                                          "chunks": [{"stem": "doc", "chunk_id": "1", "snippet": "x"}]},
+                              "status": 200}
     cfg = {"configurable": {"thread_id": "hitl-cache"}}
     g.invoke(init_state("q"), config=cfg)
     val = _interrupt_value(g, cfg)

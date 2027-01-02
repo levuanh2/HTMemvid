@@ -243,3 +243,88 @@ def test_gate_on_memory_answer_payload_carries_chunk_id(corpus, monkeypatch):  #
     payload = dict(out.get("payload") or {})
     main._attach_evidence(payload, out)
     assert [(c["stem"], c["chunk_id"]) for c in payload["chunks"]] == [("alpha", "0")]
+
+
+# ---------- S6B-PD-003: cache-hit citation parity ----------
+
+def _cache_graph(monkeypatch, c, calls):
+    qb.base_env(monkeypatch)
+    return qb.build(retriever=qb.StubRetriever([]),
+                    summarize=lambda q, chunks, **k: calls.append(1) or "câu trả lời",
+                    retriever_for_state=_rfactory(c).for_state, auth_required=True)
+
+
+def test_cache_hit_returns_the_same_display_evidence(rcorpus, monkeypatch):
+    import app.main as main
+    calls = []
+    g, cache = _cache_graph(monkeypatch, rcorpus, calls)
+    first = qb.run(g, _pinned_state(rcorpus, "A", ["doc_a"]), thread_id="c1")
+    second = qb.run(g, _pinned_state(rcorpus, "A", ["doc_a"], job_id="j2"), thread_id="c2")
+    assert second["runtime_path"] == "cache" and len(calls) == 1
+    fresh, hit = dict(first["payload"]), dict(second["payload"])
+    main._attach_evidence(fresh, first)
+    main._attach_evidence(hit, second)
+    assert hit["chunks"] == fresh["chunks"] == [
+        {"stem": "doc_a", "chunk_id": "101", "snippet": "video QR lưu chunk của A"}]
+    assert hit["sources"] == fresh["sources"] == ["doc_a"]
+
+
+def test_cached_entry_without_display_evidence_is_not_served(rcorpus, monkeypatch):
+    calls = []
+    g, cache = _cache_graph(monkeypatch, rcorpus, calls)
+    first = qb.run(g, _pinned_state(rcorpus, "A", ["doc_a"]), thread_id="o1")
+    key = first["cache_key"]
+    old = cache[key]
+    cache[key] = {**old, "payload": {"answer": old["payload"]["answer"]}}  # pre-fix shape
+    second = qb.run(g, _pinned_state(rcorpus, "A", ["doc_a"], job_id="j2"), thread_id="o2")
+    assert second.get("runtime_path") != "cache" and len(calls) == 2
+    assert cache[key]["payload"]["chunks"][0]["chunk_id"] == "101"
+
+
+def test_incomplete_presentation_is_not_cached(rcorpus, monkeypatch):
+    from app.graphs import evidence_presentation as ep
+    assert not ep.presentation_complete({"answer": "a", "sources": ["s"],
+                                         "chunks": [{"stem": "s", "chunk_id": "", "snippet": "x"}]})
+    assert not ep.presentation_complete({"answer": "a", "sources": ["t"],
+                                         "chunks": [{"stem": "s", "chunk_id": "1", "snippet": "x"}]})
+    assert ep.presentation_complete({"answer": "a", "sources": ["s"],
+                                     "chunks": [{"stem": "s", "chunk_id": "1", "snippet": "x"}]})
+
+
+def test_http_fresh_then_l1_cache_hit_have_same_citations(rcorpus, monkeypatch, client):
+    """Personal Dot's S6B-PD-003 route: POST /query twice -> /query-status, real L1."""
+    import time
+    import app.main as be
+    calls = []
+    qb.base_env(monkeypatch)
+    monkeypatch.setattr(be, "_auth_protect_enabled", lambda: True)
+    monkeypatch.setattr(be, "_current_user_id", lambda: "A")
+    monkeypatch.setattr(be, "SOURCE_REGISTRY_PATH", rcorpus["registry"])
+    monkeypatch.setattr(be, "_load_source_registry",
+                        lambda: json.loads(rcorpus["registry"].read_text()))
+    be._query_cache.clear()
+    g, _ = qb.build(retriever=qb.StubRetriever([]),
+                    summarize=lambda q, chunks, **k: calls.append(1) or "câu trả lời",
+                    retriever_for_state=_rfactory(rcorpus).for_state, auth_required=True,
+                    make_cache_key=be._make_query_cache_key, get_cached=be._get_cached_query,
+                    set_cached=be._set_cached_query)
+    monkeypatch.setattr(be, "QUERY_GRAPH", g)
+
+    def ask():
+        jid = client.post("/query", json={"q": "Video QR lưu gì?", "sources": ["doc_a"]}).get_json()["job_id"]
+        for _ in range(200):
+            body = client.get(f"/query-status/{jid}").get_json() or {}
+            if body.get("status") == "done":
+                return body
+            time.sleep(0.02)
+        raise AssertionError(body)
+
+    try:
+        fresh, hit = ask(), ask()
+    finally:
+        be._query_cache.clear()
+    assert len(calls) == 1, "second request must be an answer-cache hit"
+    pf, ph = fresh["result"]["payload"], hit["result"]["payload"]
+    assert ph["chunks"] == pf["chunks"] == [
+        {"stem": "doc_a", "chunk_id": "101", "snippet": "video QR lưu chunk của A"}]
+    assert ph["sources"] == pf["sources"] == ["doc_a"]

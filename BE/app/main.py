@@ -1797,55 +1797,12 @@ def _attach_evidence(payload: dict, out: dict, max_chunks: int = 12) -> None:
     """Bổ sung provenance (`sources` + `chunks`) vào payload query từ state của graph,
     để FE dựng "lề bằng chứng". CHỈ THÊM (additive) — không đổi answer/error.
 
-    Tái dùng stem canonical đã có trong state (`retrieved_sources`/`retrieved_stems`)
-    và prefix "[Nguồn: <stem>, đoạn <id>]" do node RetrieveFAISS gắn — KHÔNG suy lại
-    định danh (xem .playbook: một nguồn sự thật cho source_stem)."""
+    S6B-PD-003: one canonical builder (app.graphs.evidence_presentation), also used by
+    Finalize before the answer-cache write, so fresh and cached results match."""
     if not isinstance(payload, dict) or not isinstance(out, dict):
         return
-    srcs = out.get("retrieved_sources")
-    if isinstance(srcs, list) and srcs and not payload.get("sources"):
-        seen: list[str] = []
-        for s in srcs:
-            s = str(s).strip()
-            if s and s not in seen:
-                seen.append(s)
-        if seen:
-            payload["sources"] = seen
-    chunks = out.get("retrieved_chunks")
-    stems = out.get("retrieved_stems")
-    ids = out.get("retrieved_chunk_ids")
-    # S6B-PD-002: use the graph's structured IDs/stems when they are aligned with the
-    # chunks (Memory Tree excerpts and INCLUDE_CHUNK_SOURCE_TAGS=0 carry no text tag).
-    # Only when they are missing or not aligned does the text tag decide.
-    aligned = (isinstance(chunks, list) and isinstance(ids, list) and isinstance(stems, list)
-               and len(ids) == len(chunks) and len(stems) == len(chunks))
-    if isinstance(chunks, list) and chunks and not payload.get("chunks"):
-        ev: list[dict] = []
-        for i, c in enumerate(chunks[:max_chunks]):
-            text = str(c) if c is not None else ""
-            stem, chunk_id = "", ""
-            m = _CITE_PREFIX_RE.match(text)
-            if m:
-                text = text[m.end():]
-            if aligned:
-                stem = str(stems[i] or "").strip()
-                chunk_id = str(ids[i]).strip() if ids[i] is not None else ""
-                if m and (m.group(1).strip() != stem or m.group(2) != chunk_id):
-                    # Tag and structured record disagree: publish no chunk ID rather
-                    # than a coordinate that may point at another passage.
-                    logging.getLogger(__name__).warning("evidence_id_mismatch index=%d", i)
-                    chunk_id = ""
-            elif m:
-                stem = m.group(1).strip()
-                chunk_id = m.group(2)
-            elif isinstance(stems, list) and i < len(stems) and stems[i]:
-                stem = str(stems[i]).strip()
-            snippet = text.strip().replace("\x00", "")
-            if len(snippet) > 600:
-                snippet = snippet[:600].rstrip() + "…"
-            ev.append({"stem": stem, "chunk_id": chunk_id, "snippet": snippet})
-        if ev:
-            payload["chunks"] = ev
+    from app.graphs.evidence_presentation import with_display_evidence
+    payload.update(with_display_evidence(payload, out, max_chunks=max_chunks))
 
 
 def _conversation_enabled() -> bool:

@@ -19,6 +19,7 @@ from app.graphs.logger import _Timer, ctx_submit, log_node_event
 from app.graphs import local_trace as _local_trace
 from app.graphs.rag_adapters import HybridRetrieverAdapter, LegacyRerankerAdapter, LegacyMemoryAnswer
 from app.graphs import evidence_gate as _evidence_gate
+from app.graphs import evidence_presentation as _evidence_presentation
 from app.graphs import evidence_parity as _evidence_parity
 from app.domains.auth import query_scope as _query_scope
 from app.domains.vectorstore.allowlist import AllowlistError
@@ -608,6 +609,12 @@ def build_query_graph(
                 attempt_id="query-cache-judge:0",
             )
             payload = cached.get("payload") if isinstance(cached, dict) else None
+            if (isinstance(payload, dict) and str(payload.get("answer") or "").strip()
+                    and not _evidence_presentation.presentation_complete(payload)):
+                # Entry written before S6B-PD-003 (no display evidence): not served.
+                cache_facade.METRICS["hit_skipped_evidence_presentation"] += 1
+                payload = None
+                cached = None
             if isinstance(payload, dict) and str(payload.get("answer") or "").strip():
                 status = int(cached.get("status", 200))
                 log_sink(state["job_id"], "CacheLookup", "ok", t.ms(), {"hit": True})
@@ -1379,6 +1386,13 @@ def build_query_graph(
         if (not _public_mode(state) and not _evidence_gate.enabled() and cache_key and not state.get("crag_fallback")
                 and state.get("cache_write_allowed", True)):
             if _ans:
+                # S6B-PD-003: cache exactly what is published, display evidence included.
+                payload = _evidence_presentation.with_display_evidence(payload, state)
+                if not _evidence_presentation.presentation_complete(payload):
+                    cache_facade.METRICS["write_skipped_evidence_presentation"] += 1
+                    cache_facade.logger.info("[cache] event=cache_write_skipped_evidence_presentation")
+                    _ans = ""
+            if _ans:
                 try:
                     provenance = state.get("evaluation_provenance")
                     if not isinstance(provenance, dict):
@@ -1398,6 +1412,8 @@ def build_query_graph(
                 cache_facade.logger.info("[cache] event=cache_write_skipped_empty_answer")
         log_sink(state["job_id"], "Finalize", "ok", 0.0)
         out = {**state, "progress": 100, "current_node": "Finalize"}
+        if isinstance(payload, dict) and payload is not state.get("payload"):
+            out["payload"] = payload  # the same presentation the cache now holds
         if ADAPTIVE_RETRIEVAL:
             # After the cache write on purpose: the trace is never stored in the answer cache.
             out.update(_finish_trace(state))

@@ -214,6 +214,11 @@ def test_read_only_override_preserves_qr_and_refuses_writes(corpus, monkeypatch)
             chunk_text_store.rebuild_from_videos()
         with pytest.raises(RuntimeError, match="read-only"):
             store.append_to_index(["x"], embeddings=np.ones((1,2)))
+        # Delete paths added with the QR review merge (delete-source, rebuild cleanup).
+        with pytest.raises(RuntimeError, match="read-only"):
+            chunk_text_store.delete_many([101])
+        with pytest.raises(RuntimeError, match="read-only"):
+            chunk_text_store.delete_except([])
     assert not (frozen / "chunks.sqlite").exists()
 
 
@@ -379,3 +384,85 @@ def test_lc_append_rebuild_preserves_owner_mapping_without_inventing_legacy_ids(
     # The public recompute wrapper must retain the same mapping too.
     store.rebuild_chunk_index()
     assert_retrieval_contract()
+
+
+def _two_frame_video(corpus, monkeypatch):
+    from app.domains.ingest import chunk_processor, video_utils
+    monkeypatch.setattr(video_utils, "VIDEOS_DIR", str(corpus["videos"]))
+    path, entries = chunk_processor.process_and_store_chunks(["alpha one", "alpha two"], "doc_a",
+                                                             "2027-01-02T00:00:00")
+    assert video_utils.decode_frame(path, 1) == "alpha two"
+    return path, entries
+
+
+def test_owner_adapter_refuses_another_chunks_frame_by_qr_checksum(corpus, monkeypatch):
+    """QR-PD-010 port composition: a pointer that lands on another chunk's frame (re-encoded
+    video) must not be accepted for a row with no text digest; its QR checksum decides."""
+    path, entries = _two_frame_video(corpus, monkeypatch)
+    corpus["rows"]["101"] = {"source_stem": "doc_a", "source_id": "id-a", "video": path,
+                             "frame_index": 1, "qr_checksum": entries[0]["qr_checksum"]}
+    _write(corpus["idx"] / "index.json", corpus["rows"])
+    with pytest.raises(AllowlistError, match="owned_chunk_text_unavailable"):
+        read_owned_texts(_snapshot(corpus))
+    corpus["rows"]["101"]["frame_index"] = 0
+    _write(corpus["idx"] / "index.json", corpus["rows"])
+    assert read_owned_texts(_snapshot(corpus))[101] == "alpha one"
+
+
+def test_owned_rebuild_keeps_the_qr_checksum(corpus, monkeypatch, tmp_path):
+    path, entries = _two_frame_video(corpus, monkeypatch)
+    corpus["rows"]["101"] = {"source_stem": "doc_a", "source_id": "id-a", "video": path,
+                             "frame_index": 0, "qr_checksum": entries[0]["qr_checksum"]}
+    _write(corpus["idx"] / "index.json", corpus["rows"])
+    from app.domains.vectorstore.rebuild import rebuild_owned_index
+    dest = tmp_path / "owned"
+    identity = {"embedding_provider": "fixture", "embedding_model_name": "f", "embedding_strategy": "s"}
+    rebuild_owned_index(registry_path=corpus["registry"], index_dir=corpus["idx"],
+        video_root=corpus["videos"], user_id="A", destination=dest,
+        embed=lambda texts: [[2, 0] for _ in texts], embedding_identity=identity)
+    meta = json.loads((dest / "index.json").read_text(encoding="utf-8"))
+    assert meta["101"]["qr_checksum"] == entries[0]["qr_checksum"]
+
+
+def test_decode_cache_is_keyed_by_the_rows_checksum(corpus, monkeypatch):
+    """Two rows pointing at one frame: the cached text of the first must not serve the
+    second, whose checksum belongs to another chunk."""
+    from app.domains.vectorstore import store, chunk_text_store as cts
+    path, entries = _two_frame_video(corpus, monkeypatch)
+    meta = {"1": {"video": path, "frame_index": 0, "qr_checksum": entries[0]["qr_checksum"]},
+            "2": {"video": path, "frame_index": 0, "qr_checksum": entries[1]["qr_checksum"]}}
+    monkeypatch.setattr(store, "load_meta", lambda: meta)
+    cts._decode_cache.clear()
+    try:
+        assert cts._from_inline_or_video(1) == "alpha one"
+        assert cts._from_inline_or_video(2) is None
+    finally:
+        cts._decode_cache.clear()
+
+
+def test_owned_rebuild_keeps_headings_part_order_and_logical_frame(corpus, monkeypatch, tmp_path):
+    """The private owner copy is a rebuild input too: without headings, part order and the
+    logical frame, the mind map loses its sections and a later /rebuild-index renumbers ids."""
+    path, entries = _two_frame_video(corpus, monkeypatch)
+    structure = {"heading_path": "Chương 1 > 1.2", "parent_id": "3", "sub_order": 2,
+                 "total_parts": 2, "is_subchunk": True, "qr_frame": 0}
+    corpus["rows"]["101"] = {"source_stem": "doc_a", "source_id": "id-a", "video": path,
+                             "frame_index": 0, "qr_checksum": entries[0]["qr_checksum"], **structure}
+    corpus["rows"]["105"]["heading_path"] = "Chương 1 > 1.3"
+    _write(corpus["idx"] / "index.json", corpus["rows"])
+    from app.domains.vectorstore.rebuild import rebuild_owned_index
+    dest = tmp_path / "owned"
+    identity = {"embedding_provider": "fixture", "embedding_model_name": "f", "embedding_strategy": "s"}
+    rebuild_owned_index(registry_path=corpus["registry"], index_dir=corpus["idx"],
+        video_root=corpus["videos"], user_id="A", destination=dest,
+        embed=lambda texts: [[2, 0] for _ in texts], embedding_identity=identity)
+    meta = json.loads((dest / "index.json").read_text(encoding="utf-8"))
+    assert {k: meta["101"][k] for k in structure} == structure
+    assert meta["105"]["heading_path"] == "Chương 1 > 1.3" and "qr_frame" not in meta["105"]
+
+
+def test_structure_values_of_another_shape_are_left_out(corpus):
+    corpus["rows"]["101"].update(sub_order={"not": "scalar"}, heading_path="Mục 1")
+    _write(corpus["idx"] / "index.json", corpus["rows"])
+    row = next(r for r in _snapshot(corpus).chunks if r.chunk_id == 101)
+    assert dict(row.structure) == {"heading_path": "Mục 1"}

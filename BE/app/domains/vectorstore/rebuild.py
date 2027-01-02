@@ -73,6 +73,7 @@ def rebuild_owned_index(*, registry_path: Path, index_dir: Path, video_root: Pat
             entry = {"source_id": row.source_id, "source_stem": row.source_stem,
                      "text_sha256": text_digest(texts[row.chunk_id]),
                      "category": row.category, "language": row.language}
+            entry.update(dict(row.structure))  # headings and part order survive the private copy
             if row.video and row.frame_index is not None:
                 src = checked_video_path(snapshot, row)
                 target = staging / "videos" / src.name
@@ -86,6 +87,8 @@ def rebuild_owned_index(*, registry_path: Path, index_dir: Path, video_root: Pat
                         raise AllowlistError("qr_copy_integrity_failed")
                     copied[src] = target
                 entry.update(video=copied[src].relative_to(staging).as_posix(), frame_index=row.frame_index)
+                if row.qr_checksum:
+                    entry["qr_checksum"] = row.qr_checksum  # keep the copy checksum-verifiable
                 # QR remains canonical: do not embed duplicate inline text for video rows.
             else:
                 entry["text"] = texts[row.chunk_id]

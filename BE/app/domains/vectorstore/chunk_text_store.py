@@ -19,7 +19,7 @@ _lock = threading.RLock()
 # reopened whenever the path changed, so an evaluation reading a private index copy and
 # a production request in the same process kept swapping each other's handle.
 _conns: dict[tuple[str, bool], sqlite3.Connection] = {}
-_decode_cache: OrderedDict[tuple[str, str, int], str] = OrderedDict()
+_decode_cache: OrderedDict[tuple[str, str, int, str], str] = OrderedDict()
 _DECODE_CACHE_MAX = max(0, int(os.getenv("CHUNK_TEXT_DECODE_CACHE", "512")))
 
 
@@ -97,6 +97,37 @@ def put_many(items: list[tuple[int, str]]) -> None:
         conn.commit()
 
 
+def delete_many(ids: Iterable[int]) -> int:
+    """Xoá text của các chunk đã bị xoá khỏi index. Không có bước này thì "xoá tài liệu"
+    vẫn để nguyên văn bản trên đĩa trong chunks.sqlite, và id được dùng lại có thể đọc nhầm."""
+    from app.domains.vectorstore import store
+    store.refuse_writes("chunk text delete")  # a read-only override never deletes from the frozen copy
+    rows = [(int(cid),) for cid in ids]
+    if not rows:
+        return 0
+    conn = _get_conn()
+    with _lock:
+        cur = conn.executemany("DELETE FROM chunks WHERE chunk_id=?", rows)
+        conn.commit()
+        _decode_cache.clear()
+        return cur.rowcount if cur.rowcount is not None else 0
+
+
+def delete_except(keep_ids: Iterable[int]) -> int:
+    """Xoá mọi dòng có chunk_id KHÔNG thuộc keep_ids (dọn sau khi dựng lại index)."""
+    from app.domains.vectorstore import store
+    store.refuse_writes("chunk text cleanup")  # a read-only override never deletes from the frozen copy
+    keep = {int(c) for c in keep_ids}
+    conn = _get_conn()
+    with _lock:
+        ids = [r[0] for r in conn.execute("SELECT chunk_id FROM chunks").fetchall() if int(r[0]) not in keep]
+        if ids:
+            conn.executemany("DELETE FROM chunks WHERE chunk_id=?", [(i,) for i in ids])
+            conn.commit()
+        _decode_cache.clear()
+        return len(ids)
+
+
 def _from_sqlite(chunk_id: int) -> Optional[str]:
     with _lock:
         conn = _get_conn()
@@ -130,14 +161,16 @@ def _from_inline_or_video(chunk_id: int) -> Optional[str]:
         if not path.is_relative_to(root) or not path.is_file():
             return None
         video = str(path)
-    key = (str(store.active_index_dir()), video, fi)
+    # The checksum is part of the key: a cached text is only served for the chunk it was
+    # verified against, never for another row that points at the same frame.
+    key = (str(store.active_index_dir()), video, fi, entry.get("qr_checksum") or "")
     with _lock:
         if key in _decode_cache:
             _decode_cache.move_to_end(key)
             return _decode_cache[key]
     from app.domains.ingest import video_utils
     try:
-        txt = video_utils.decode_frame(video, fi)
+        txt = video_utils.decode_frame(video, fi, entry.get("qr_checksum"))
     except Exception:
         return None
     if txt:
@@ -209,7 +242,7 @@ def rebuild_from_videos() -> int:
         t = (v.get("text") or "").strip()
         if not t and v.get("video") and v.get("frame_index") is not None:
             try:
-                t = video_utils.decode_frame(str(v["video"]), int(v["frame_index"])) or ""
+                t = video_utils.decode_frame(str(v["video"]), int(v["frame_index"]), v.get("qr_checksum")) or ""
             except Exception:
                 t = ""
         if t:

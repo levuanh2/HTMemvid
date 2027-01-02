@@ -477,6 +477,7 @@ def append_chunks_to_lc_index(
     custom_metadata: Optional[List[Dict[str, Any]]] = None,
     batch_size: int = 32,
     embeddings: Optional[Any] = None,
+    ids: Optional[List[int]] = None,
     *, vector_identity: dict | None = None,
 ) -> List[int]:
     if embeddings is None and _skip_faiss_in_ci():
@@ -490,8 +491,13 @@ def append_chunks_to_lc_index(
     for k in (meta or {}).keys():
         if isinstance(k, str) and k.isdigit():
             existing_ids.append(int(k))
-    next_id = max(existing_ids) + 1 if existing_ids else 0
-    ids = list(range(next_id, next_id + len(chunks)))
+    if ids is not None:
+        ids = [int(i) for i in ids]
+        if len(ids) != len(chunks) or len(set(ids)) != len(ids) or set(ids) & set(existing_ids):
+            raise ValueError("append_chunks_to_lc_index: explicit ids must be unique, new, one per chunk")
+    else:
+        next_id = max(existing_ids) + 1 if existing_ids else 0
+        ids = list(range(next_id, next_id + len(chunks)))
 
     now = datetime.now().isoformat()
     docs: List[Document] = []
@@ -751,6 +757,7 @@ def append_to_index(
     custom_metadata: List[Dict] = None,
     batch_size: int = 32,
     embeddings: Optional[Any] = None,
+    ids: Optional[List[int]] = None,
     *, vector_identity: dict | None = None,
 ) -> List[int]:
     """Thêm chunk vào index.
@@ -771,7 +778,7 @@ def append_to_index(
     if _use_lc_vector_store():
         # Never fall through to a different backend after a failed LC write.
         return append_chunks_to_lc_index(chunks, video_name, custom_metadata, batch_size,
-                                         embeddings, vector_identity=vector_identity)
+                                         embeddings, ids=ids, vector_identity=vector_identity)
 
     if embeddings is not None:
         incoming = _precomputed_identity(vector_identity)
@@ -814,8 +821,15 @@ def append_to_index(
     for k in (meta or {}).keys():
         if isinstance(k, str) and k.isdigit():
             existing_ids.append(int(k))
-    next_id = max(existing_ids) + 1 if existing_ids else 0
-    ids = np.arange(next_id, next_id + len(chunks), dtype="int64")
+    if ids is not None:
+        # Dựng lại từ video giữ nguyên chunk_id cũ (sơ đồ tư duy, tóm tắt, Memory Tree đã lưu
+        # trỏ tới các id này). Id phải duy nhất và chưa có trong index hiện tại.
+        ids = np.asarray([int(i) for i in ids], dtype="int64")
+        if len(ids) != len(chunks) or len(set(ids.tolist())) != len(ids) or set(ids.tolist()) & set(existing_ids):
+            raise ValueError("append_to_index: explicit ids must be unique, new, one per chunk")
+    else:
+        next_id = max(existing_ids) + 1 if existing_ids else 0
+        ids = np.arange(next_id, next_id + len(chunks), dtype="int64")
 
     idx = _load_index(dim)
     stored_identity = _append_identity(meta, incoming, existing=Path(INDEX_PATH).exists())
@@ -926,6 +940,15 @@ def search_index(query: str, k: int = 5) -> List[str]:
     return results
 
 
+def _delete_chunk_texts(chunk_ids: List[int]) -> None:
+    """Text của chunk đã xoá khỏi index cũng phải rời chunks.sqlite (xoá tài liệu = xoá thật)."""
+    try:
+        import app.domains.vectorstore.chunk_text_store as chunk_text_store
+        chunk_text_store.delete_many(chunk_ids)
+    except Exception as exc:
+        print(f"[vector_store] chunk text cleanup failed: {exc}")
+
+
 @_index_writer
 def delete_source_from_index(video_name: str):
     meta = _load_meta()
@@ -953,6 +976,7 @@ def delete_source_from_index(video_name: str):
     except Exception:
         _save_meta_with_updated_num_chunks(keep_meta)
         rebuild_chunk_index(keep_meta)
+    _delete_chunk_texts(chunk_ids)
 
 
 @_index_writer
@@ -990,6 +1014,7 @@ def delete_chunks_by_source(source_id: str) -> int:
     except Exception:
         _save_meta_with_updated_num_chunks(keep_meta)
         rebuild_chunk_index(keep_meta)
+    _delete_chunk_texts(chunk_ids)
 
     return deleted
 

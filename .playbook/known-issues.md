@@ -1,5 +1,134 @@
 # Known Issues
 
+## (ĐÃ SỬA 2027-01-01, review) Sơ đồ tư duy mất mục; dựng lại từ video mất metadata; tài liệu đã xoá sống lại; QR phiên bản 21 không đọc được
+
+- **Triệu chứng (chạy thật qua app, tài liệu Markdown tiếng Việt):**
+  1. `CHUNK_SIZE=3000`: mục "1.4" biến mất khỏi sơ đồ tư duy, nội dung của nó nằm dưới "1.2"; phần
+     đầu của "1.2" mất tiêu đề và bị đẩy xuống cuối. Có cả trên `main`.
+  2. Sau `/rebuild-index`, mỗi dòng index chỉ còn `video/parent_id/text`; mất `source_id`,
+     `source_stem`, `heading_path`, `frame_index`, metadata tài liệu; chunk_id bị đánh lại (11 → 7),
+     nên `chunk_refs` của sơ đồ/tóm tắt/Memory Tree đã lưu trỏ sang đoạn khác, sơ đồ sau rebuild mất
+     hết tiêu đề mục, và phạm vi chủ sở hữu (`OwnerGrant.allows_chunk`) loại mọi dòng.
+  3. Rebuild → `/delete-source` → rebuild: tài liệu đã xoá quay lại đủ 12 đoạn. Xoá tài liệu cũng để
+     nguyên văn bản trong `chunks.sqlite`.
+  4. 40 đoạn tiếng Việt độ dài ngẫu nhiên: 1 đoạn 764 byte không đọc lại được (ngay cả video chưa
+     nén lại) → rebuild từ chối cả tài liệu.
+- **Root cause:**
+  1. `input_collector` tra `parent_id` như một KHOÁ CHUNK, nhưng `chunk_processor` ghi `parent_id` là
+     số thứ tự QR và đánh `is_subchunk=True` cho MỌI phần → nhóm nào cũng "mồ côi", và khi số thứ tự
+     trùng khoá của một chunk khác thì bị gộp nhầm vào chunk đó. Test cũ dựng dữ liệu sai dạng.
+  2. Header QR chỉ mang văn bản + thứ tự; rebuild bỏ index cũ rồi dựng dòng mới chỉ từ header.
+  3. Rebuild ghi `video` = tên tài liệu (không phải đường dẫn mp4) → `/delete-source` (FE dùng đường
+     này vì `/list-indexed` không trả `source_id`) không tìm thấy file để xoá. `chunk_text_store`
+     không có hàm xoá.
+  4. OpenCV (Aruco và mặc định) đọc hỏng nhiều mã QR phiên bản 21 (đo: 7/40, 5/8 hỏng trên ảnh gốc;
+     phiên bản 22 cùng nội dung 40/40). Ingest không đọc lại frame vừa tạo.
+- **Fix (nhánh review/fix-4-high, trên claude/nckh-qr-complete 9886d12):**
+  1. Gom phần theo `(source_stem, parent_id)`, đặt ở vị trí phần đầu, lấy heading của phần đầu, ghép
+     không thêm ký tự (chỉ thêm một dấu cách cho phần kiểu cũ đã strip sau dấu câu).
+  2. Rebuild đọc index cũ trước khi xoá, ghép theo (tên file video, frame): khôi phục TỪNG PHẦN với
+     đúng chunk_id + metadata cũ (`append_to_index(ids=...)`). Không có index cũ thì dòng gộp mang
+     đường dẫn video thật và `source_id/source_stem` từ registry khi khớp đúng một nguồn. Sau rebuild
+     xoá các dòng `chunks.sqlite` không còn trong index.
+  3. `delete_chunks_by_source` / `delete_source_from_index` xoá luôn text trong `chunks.sqlite`
+     (`chunk_text_store.delete_many`). `/delete-source`: nếu đường dẫn đã lưu không phải file (index do
+     rebuild cũ ghi), xoá video theo canonical stem CHÍNH XÁC như `DELETE /sources/<id>`.
+  4. `_create_qr_frame` bỏ phiên bản 21 và ĐỌC LẠI frame vừa tạo; không đọc được thì thử phiên bản lớn
+     hơn (tối đa 3 lần), vẫn không được thì frame thất bại → ingest thất bại (QR-PD-005). Ingest chậm
+     hơn khoảng 30–50% ở bước tạo QR.
+- **Lần 2 (Personal Dot, QR-PD-008):** video có frame lặp ([một, một, hai]) → bản đầu ghi `frame_index`
+  theo frame LOGIC trong header (0, 1) trong khi `decode_frame` seek frame VẬT LÝ → con trỏ 1 đọc ra
+  "một". Giờ ghép dòng cũ theo frame logic, nhưng `frame_index` là frame vật lý nơi phần đó được đọc,
+  và chỉ ghi con trỏ sau khi `decode_frame` đọc lại đúng nội dung (không thì không có con trỏ, văn bản
+  nằm inline, đếm ở `num_pointers_refused`). `rebuild_exact` chỉ đúng với fmt=2, không vì khớp dòng cũ.
+- **Regression:** `tests/test_qr_rebuild_integrity.py` (14 test + 1 test chunker, QR thật + MP4 thật) và 5 test mới trong
+  `tests/test_mindmap_input_collector.py`; cả 12 hỏng trên 9886d12.
+- **Lần 5 (Personal Dot, QR-PD-010):** dựng lại mặc định làm MẤT HẲN một tài liệu đã sẵn sàng
+  nhưng không có bản QR (`qr_recovery=false`, chỉ có text inline/sqlite) mà vẫn báo `ok`: rebuild
+  chỉ quét video, nên nguồn không có video không bao giờ được đếm. Giờ trước khi đổi bất cứ gì,
+  rebuild lập danh sách nguồn phải có (dòng index hiện tại + registry `index_ready`/`ready`) và từ
+  chối nếu có nguồn không video nào che (`missing_sources`, đếm trong /rebuild-status).
+  `allow_partial` không đủ; bỏ nguồn cần `allow_missing_sources=True` và ra `partial`. Khi từ chối
+  trước lúc đổi, không chép bản backup cũ đè lên (trước đây có thể). Giới hạn: sau khi đã bắt đầu
+  ghi thì khôi phục vẫn chỉ là best-effort cho FAISS+JSON, chưa gồm chunks.sqlite.
+- **Lần 6 (gộp thử dòng QR vào nhánh port `claude/nckh-port-s5-s6`, chỉ trên máy):** hai lỗi chỉ
+  lộ ra khi ghép. (a) `/rebuild-index` hỏng hẳn với cấu hình mặc định (`USE_LC_VECTOR_STORE=1`):
+  rebuild chỉ xoá `index.faiss`, để lại `index.pkl`; append LC của port thì từ chối cặp file lệch
+  (`existing_lc_index_unreadable`), còn code cũ lặng lẽ tạo store mới. Giờ rebuild sao lưu, xoá và
+  khôi phục `index.pkl` cùng `index.faiss`. (b) `delete_many`/`delete_except` chạy dưới read-only
+  override gặp kết nối `None` (AttributeError); giờ gọi `store.refuse_writes` như `put_many`.
+  Test cô lập: `test_index_append_quickwins.py` gán `store.META_PATH` không qua monkeypatch, và
+  `iter_all` của port đọc cả text inline trong index.json, nên fixture rebuild phải ghim `META_PATH`.
+  (c, QR-PD-010 phần ghép) adapter đọc đoạn theo chủ sở hữu của port giải mã frame KHÔNG kèm
+  `qr_checksum`, chỉ dựa `text_sha256`; dòng cũ không có digest nhận nhầm đoạn của chunk khác khi
+  video bị nén lại. Giờ `OwnedChunk` mang `qr_checksum` và decoder nhận nó; `_decode_cache` có
+  checksum trong khoá; bản dựng index riêng (`rebuild_owned_index`) giữ `qr_checksum`.
+  (d) `rebuild_owned_index` chỉ chép source/digest/category/language + con trỏ QR, bỏ mất
+  `heading_path`, `parent_id`/`sub_order`/`total_parts`/`is_subchunk` và `qr_frame`: bản sao mất mục
+  trong sơ đồ tư duy và một lần `/rebuild-index` trên nó lại đánh số lại id (kiểu QR-PD-009). Giờ
+  `OwnedChunk.structure` mang các khoá này (chỉ giá trị vô hướng, giá trị sai kiểu bị bỏ qua).
+- **Lần 4 (Personal Dot, QR-PD-009):** dựng lại LẦN HAI trên chính kết quả lần một làm mất id 41 và
+  heading (ra [40, 42]): lần một đã ghi `frame_index` VẬT LÝ (đúng theo 008), nhưng `_load_old_rows`
+  lại dùng `frame_index` làm khoá ghép với frame LOGIC. Giờ mỗi dòng có `qr_frame` (danh tính logic,
+  ghi lúc ingest và giữ qua mọi lần rebuild, kể cả dòng không có con trỏ) tách khỏi `frame_index`
+  (con trỏ seek); dòng cũ chưa có `qr_frame` thì `frame_index` của ingest chính là frame logic.
+  Regression chạy 3 lần rebuild liên tiếp với append/index.json/chunks.sqlite THẬT (không stub).
+- **Lần 3 (lỗi mức trung bình, cùng review):**
+  - `decode_frame` chỉ kiểm checksum của chính frame đọc được, nên video nén lại đổi fps (59/60 lần)
+    hay lặp frame trả nội dung của chunk khác. Giờ index lưu `qr_checksum` của từng phần (ingest và
+    rebuild), `decode_frame(..., expected_checksum)` trả None khi frame là của chunk khác.
+  - Hai lần ingest cùng tên trong cùng một giây ghi đè video lần đầu. Giờ giữ chỗ tên bằng O_EXCL,
+    trùng thì lùi sang giây sau (giữ định dạng `_YYYYMMDD_HHMMSS` mà `canonical_source_stem` cần).
+  - Lưu video lỗi bị nuốt lặng lẽ. Giờ event `ProcessChunks` là `degraded` với `video_saved=false`,
+    và capabilities của nguồn có `qr_recovery` (false khi không có bản QR).
+- **Chưa sửa:** header QR vẫn không mang `source_id`/heading, nên khi MẤT HẲN index cũ, heading và
+  chunk_id không khôi phục được (metadata lấy từ registry nếu có). Kho LangChain (`index.pkl`) không
+  được rebuild dọn.
+- **Prevention:** test cho dữ liệu dẫn xuất phải dựng bằng CHÍNH hàm ghi thật (chunk_processor,
+  ingest_graph), không tự bịa dạng dữ liệu. Mọi đường "khôi phục" phải kiểm cả metadata và định danh,
+  không chỉ văn bản. Mọi đường xoá phải liệt kê đủ các kho giữ cùng dữ liệu (index, sqlite, video,
+  registry, memory tree, sơ đồ đã lưu).
+
+## (ĐÃ SỬA 2027-01-01) Video QR: dựng lại coi tài liệu thiếu phần là đủ; dòng dài bị mất lặng lẽ khi mã hoá
+
+- **Triệu chứng (Personal Dot, QR-PD-004/-005, tái hiện bằng test):** (004) video chỉ còn phần 1/3 và
+  3/3 của một chunk → `rebuild_faiss_index_from_videos` trả `status=ok`, ghép "phần một + phần ba"
+  như một chunk đủ, `skipped=0`. (005) `process_and_store_chunks(['Đoạn ngắn.', 'x'*4000])` trả video
+  chỉ có chunk đầu: `_split_long_chunk` chỉ cắt theo câu, phần còn quá dài bị bỏ khi tạo QR thất bại.
+- **Root cause:** (004) rebuild gom theo parent mà không dùng `total` đã khai, không có cách biết
+  frame/parent nào bị mất. (005) cắt theo câu rồi `" ".join` (mất khoảng trắng gốc), không có
+  đường cắt theo từ/byte, và frame QR lỗi bị lọc đi thay vì làm hỏng cả lần ingest.
+- **Fix:** header `fmt=2` thêm `frame`/`frames` (vị trí frame, tổng frame của video). `_split_for_qr`
+  cắt KHÔNG MẤT dữ liệu (câu → từ → byte UTF-8, `"".join(parts) == chunk`); độ dài header tính thật,
+  không ước lượng. Frame QR nào lỗi → ingest ném lỗi; kiểm phần ghép lại khớp từng byte với input.
+  Rebuild: `_check_parent` → complete / unverified (header cũ) / incomplete (thiếu, trùng khác nội
+  dung, total không khớp); thiếu frame theo `frames` cũng bị phát hiện (kể cả mất trọn parent hoặc
+  frame cuối, hoặc video không đọc được frame nào). Mặc định thiếu → `IncompleteRebuildError`, KHÔNG
+  ghi index mới; `allow_partial=True` chỉ dựng phần đủ và trả `status="partial"` kèm báo cáo.
+- **Lần 2 (Personal Dot, video kiểu cũ):** bản đầu chỉ kiểm `total/order` cho `fmt=2`, nên fixture
+  gốc (header cũ, phần 1/3 + 3/3) vẫn ra `status=ok`. Giờ mọi header có `total` nguyên đều được kiểm;
+  header cũ có `total` dạng "3.2" hoặc thiếu là `unverified` và cũng phải bật `allow_partial` mới
+  dựng. Job rebuild giữ số liệu (complete/unverified/incomplete/missing) ở cả kết quả lẫn lỗi.
+- **Lần 3 (QR-PD-006/-007):** frame cũ bị lặp (cùng order, cùng nội dung) làm nội dung dựng lại bị
+  lặp → bỏ trùng theo (order, text), trùng khác nội dung vẫn bị từ chối. `/rebuild-status` trả thêm
+  `rebuild` (status, num_complete/unverified/incomplete/missing_frames; `None` là chưa biết) ở cả nhánh
+  đọc từ jobs.sqlite lẫn nhánh bộ nhớ; `num_videos` quan sát được không bị lần ghi lỗi cuối xoá mất.
+- **Regression:** `tests/test_qr_completeness.py` (20 test, gồm GET `/rebuild-status` thật cho cả hai
+  nhánh; trước đó 15 test, frame QR thật + MP4 thật, gồm đúng
+  fixture gốc của Personal Dot; trên code cũ hỏng hết), `test_qr_video_roundtrip.py` giờ so khớp rebuild CHÍNH XÁC từng ký tự.
+- **Prevention:** mọi phép cắt nội dung trước khi mã hoá phải chứng minh ghép lại đúng input; mọi
+  đường "phục hồi" phải tự kiểm được tính đủ (khai báo tổng trong dữ liệu), thiếu thì báo, không
+  âm thầm trả ok.
+
+## (ĐÃ SỬA 2027-01-01) Chunk mở đầu bằng ". " của câu trước
+
+- **Triệu chứng:** nhiều chunk (và nút sơ đồ tư duy, trích dẫn) bắt đầu bằng ". Đại số quan hệ...".
+- **Root cause:** `RecursiveCharacterTextSplitter` mặc định `keep_separator=True` (= "start") gắn
+  separator ". " vào ĐẦU mảnh sau.
+- **Fix:** `keep_separator="end"` trong `chunking.chunk_markdown_spans`. Lưu ý: ranh giới chunk của lần
+  ingest MỚI đổi (index cũ giữ nguyên); so sánh benchmark cần ingest lại cả hai phía.
+- **Regression:** `test_chunks_do_not_start_with_the_previous_sentence_period`.
+
 ## (31-12-2026) Vectorstore sai chiều hoặc backend không được ghi đè khi append
 
 - Root cause: `_load_index` từng xoá index khác dimension/hỏng rồi tạo mới, hoặc đổi positional index sang IDMap theo arange dù metadata chưa chứng minh ánh xạ. LC load trả None có thể dẫn tạo mới đè file cũ.

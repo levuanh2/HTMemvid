@@ -30,6 +30,24 @@ class OwnedChunk:
     category: str | None = None
     language: str | None = None
     qr_checksum: str | None = None  # checksum of this chunk's QR payload, from ingest/rebuild
+    # Structural metadata the mind map, Memory Tree and a later /rebuild-index need: section
+    # heading, parent/part order and the logical QR frame (QR-PD-009). Scalars only.
+    structure: tuple = ()
+
+
+_STRUCTURE_KEYS = ("heading_path", "parent_id", "sub_order", "total_parts", "is_subchunk", "qr_frame")
+
+
+def _structure(row: dict) -> tuple:
+    out = []
+    for k in _STRUCTURE_KEYS:
+        v = row.get(k)
+        if v is None:
+            continue
+        # Copied, never trusted: a value of another shape is left out rather than failing reads.
+        if isinstance(v, bool) or (isinstance(v, int) and v >= 0) or (isinstance(v, str) and len(v) <= 4096):
+            out.append((k, v))
+    return tuple(out)
 
 
 def text_digest(text: str) -> str:
@@ -54,7 +72,8 @@ def _metadata_row(cid: int, row: dict) -> OwnedChunk:
         video = None
     return OwnedChunk(cid, row["source_id"], row["source_stem"], inline, digest,
                       video or None, frame if video else None, row.get("category"), row.get("language"),
-                      checksum if video else None)
+                      checksum if video else None,
+                      tuple(kv for kv in _structure(row) if video or kv[0] != "qr_frame"))
 
 
 @dataclass(frozen=True)

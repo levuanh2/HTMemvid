@@ -438,3 +438,31 @@ def test_decode_cache_is_keyed_by_the_rows_checksum(corpus, monkeypatch):
         assert cts._from_inline_or_video(2) is None
     finally:
         cts._decode_cache.clear()
+
+
+def test_owned_rebuild_keeps_headings_part_order_and_logical_frame(corpus, monkeypatch, tmp_path):
+    """The private owner copy is a rebuild input too: without headings, part order and the
+    logical frame, the mind map loses its sections and a later /rebuild-index renumbers ids."""
+    path, entries = _two_frame_video(corpus, monkeypatch)
+    structure = {"heading_path": "Chương 1 > 1.2", "parent_id": "3", "sub_order": 2,
+                 "total_parts": 2, "is_subchunk": True, "qr_frame": 0}
+    corpus["rows"]["101"] = {"source_stem": "doc_a", "source_id": "id-a", "video": path,
+                             "frame_index": 0, "qr_checksum": entries[0]["qr_checksum"], **structure}
+    corpus["rows"]["105"]["heading_path"] = "Chương 1 > 1.3"
+    _write(corpus["idx"] / "index.json", corpus["rows"])
+    from app.domains.vectorstore.rebuild import rebuild_owned_index
+    dest = tmp_path / "owned"
+    identity = {"embedding_provider": "fixture", "embedding_model_name": "f", "embedding_strategy": "s"}
+    rebuild_owned_index(registry_path=corpus["registry"], index_dir=corpus["idx"],
+        video_root=corpus["videos"], user_id="A", destination=dest,
+        embed=lambda texts: [[2, 0] for _ in texts], embedding_identity=identity)
+    meta = json.loads((dest / "index.json").read_text(encoding="utf-8"))
+    assert {k: meta["101"][k] for k in structure} == structure
+    assert meta["105"]["heading_path"] == "Chương 1 > 1.3" and "qr_frame" not in meta["105"]
+
+
+def test_structure_values_of_another_shape_are_left_out(corpus):
+    corpus["rows"]["101"].update(sub_order={"not": "scalar"}, heading_path="Mục 1")
+    _write(corpus["idx"] / "index.json", corpus["rows"])
+    row = next(r for r in _snapshot(corpus).chunks if r.chunk_id == 101)
+    assert dict(row.structure) == {"heading_path": "Mục 1"}

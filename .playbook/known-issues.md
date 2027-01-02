@@ -63,6 +63,10 @@
   `qr_checksum`, chỉ dựa `text_sha256`; dòng cũ không có digest nhận nhầm đoạn của chunk khác khi
   video bị nén lại. Giờ `OwnedChunk` mang `qr_checksum` và decoder nhận nó; `_decode_cache` có
   checksum trong khoá; bản dựng index riêng (`rebuild_owned_index`) giữ `qr_checksum`.
+  (d) `rebuild_owned_index` chỉ chép source/digest/category/language + con trỏ QR, bỏ mất
+  `heading_path`, `parent_id`/`sub_order`/`total_parts`/`is_subchunk` và `qr_frame`: bản sao mất mục
+  trong sơ đồ tư duy và một lần `/rebuild-index` trên nó lại đánh số lại id (kiểu QR-PD-009). Giờ
+  `OwnedChunk.structure` mang các khoá này (chỉ giá trị vô hướng, giá trị sai kiểu bị bỏ qua).
 - **Lần 4 (Personal Dot, QR-PD-009):** dựng lại LẦN HAI trên chính kết quả lần một làm mất id 41 và
   heading (ra [40, 42]): lần một đã ghi `frame_index` VẬT LÝ (đúng theo 008), nhưng `_load_old_rows`
   lại dùng `frame_index` làm khoá ghép với frame LOGIC. Giờ mỗi dòng có `qr_frame` (danh tính logic,
